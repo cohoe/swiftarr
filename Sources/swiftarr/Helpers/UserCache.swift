@@ -83,6 +83,46 @@ public struct UserCacheData: Authenticatable, SessionAuthenticatable, Sendable {
 		}
 	}
 
+	/// Whether this user may view the registration code of, or unlock recovery for, an account at `level`. A registration
+	/// code can reset the account's password, so staff accounts may only be managed by someone who could also promote
+	/// or demote them (see `UserAccessLevel.canManageStaffLevel(_:)`).
+	func canManageAccount(atLevel level: UserAccessLevel) -> Bool {
+		guard canManageAccounts else {
+			return false
+		}
+		return level < .moderator || accessLevel == .admin || accessLevel.canManageStaffLevel(level)
+	}
+
+	/// Throws unless this user may manage every account in `accounts` (a primary account and its alts).
+	func guardCanManageAccounts(_ accounts: [User]) throws {
+		try guardCanManageAccounts()
+		guard accounts.allSatisfy({ canManageAccount(atLevel: $0.accessLevel) }) else {
+			throw Abort(.forbidden, reason: "You cannot manage accounts with a higher access level than your own.")
+		}
+	}
+
+	/// TwitarrTeam and above (so THO and admin too) may assign and remove any user role.
+	var canManageRoles: Bool {
+		accessLevel.hasAccess(.twitarrteam)
+	}
+
+	/// TwitarrTeam and above, or users granted the Shutternaut Manager role, may assign and remove the Shutternaut role.
+	var canManageShutternauts: Bool {
+		canManageRoles || userRoles.contains(.shutternautmanager)
+	}
+
+	func guardCanManageRoles() throws {
+		guard canManageRoles else {
+			throw Abort(.forbidden, reason: "Access is restricted to TwitarrTeam or higher.")
+		}
+	}
+
+	func guardCanManageShutternauts() throws {
+		guard canManageShutternauts else {
+			throw Abort(.forbidden, reason: "Access is restricted to TwitarrTeam or Shutternaut Managers.")
+		}
+	}
+
 	func makeHeader() -> UserHeader {
 		return UserHeader(
 			userID: userID,
@@ -178,6 +218,11 @@ extension UserCacheData {
 			guard PrivilegedUser.serviceAccountsWithPasswords.contains(basic.username.lowercased()) else {
 				return
 			}
+			// Guesses are limited per client IP, sharing those buckets with the login route.
+			let attempt = try await AuthRateLimiter.reserve(
+				AuthRateLimiter.Bucket.serviceAccountLogin(basic.username, ip: request.rateLimitClientIP),
+				on: request
+			)
 
 			guard let cacheUser = request.userCache.getUser(username: basic.username),
 				let user = try await User.query(on: request.db).filter(\.$id == cacheUser.userID).first()
@@ -187,6 +232,7 @@ extension UserCacheData {
 
 			if try await request.password.async.verify(basic.password, created: user.password) {
 				request.auth.login(cacheUser)
+				await attempt.refund(on: request)
 			}
 		}
 	}
@@ -281,9 +327,7 @@ extension Application {
 	/// `User`s. LifecycleHandler is another part of Vapor's Services API.
 	/// Load all users into cache at startup.
 	func initializeUserCache(_ app: Application) async throws {
-		if app.environment.arguments.count > 1,
-			app.environment.arguments[1].lowercased().hasSuffix("migrate")
-		{
+		if app.isRunningMigrateCommand {
 			return
 		}
 
@@ -314,6 +358,53 @@ extension Application {
 		}
 		return nil
 	}
+		@discardableResult
+		public func updateUser(_ userUUID: UUID) async throws -> UserCacheData {
+			let cacheData = try await getUpdatedUserCacheData(userUUID)
+			let cacheLock = locks.lock(for: Application.UserCacheLockKey.self)
+			// It's possible another thread could add this cache entry while this thread is
+			// building it. That's okay.
+			cacheLock.withLock {
+				Application.userCacheStorage.cacheUser(cacheData)
+			}
+			return cacheData
+		}
+
+		public func updateUsers(_ uuids: [UUID]) async throws {
+			let cacheData = try await withThrowingTaskGroup(of: UserCacheData.self, returning: [UserCacheData].self) {
+				group in
+				for userID in uuids {
+					group.addTask { try await self.getUpdatedUserCacheData(userID) }
+				}
+				var results = [UserCacheData]()
+				for try await ucd in group {
+					results.append(ucd)
+				}
+				return results
+			}
+
+			let cacheLock = locks.lock(for: Application.UserCacheLockKey.self)
+			cacheLock.withLock {
+				cacheData.forEach { userCacheData in
+					Application.userCacheStorage.cacheUser(userCacheData)
+				}
+			}
+		}
+
+		private func getUpdatedUserCacheData(_ userID: UUID) async throws -> UserCacheData {
+			async let user = User.query(on: db).filter(\.$id == userID)
+				.with(\.$token)
+				.with(\.$roles)
+				.with(\.$muteWords)
+				.first()
+			async let blocks = try redis.getBlocks(for: userID)
+			guard let user = try await user else {
+				throw Abort(.internalServerError, reason: "user not found")
+			}
+			let mutewords = user.muteWords.map { $0.word }
+			let cacheData = try await UserCacheData(userID: userID, user: user, blocks: blocks, mutewords: mutewords)
+			return cacheData
+		}
 }
 
 extension Request {
@@ -462,50 +553,11 @@ extension Request {
 		// MARK: updating
 		@discardableResult
 		public func updateUser(_ userUUID: UUID) async throws -> UserCacheData {
-			let cacheData = try await getUpdatedUserCacheData(userUUID)
-			let cacheLock = request.application.locks.lock(for: Application.UserCacheLockKey.self)
-			// It's possible another thread could add this cache entry while this thread is
-			// building it. That's okay.
-			cacheLock.withLock {
-				Application.userCacheStorage.cacheUser(cacheData)
-			}
-			return cacheData
+			return try await request.application.updateUser(userUUID)
 		}
 
 		public func updateUsers(_ uuids: [UUID]) async throws {
-			let cacheData = try await withThrowingTaskGroup(of: UserCacheData.self, returning: [UserCacheData].self) {
-				group in
-				for userID in uuids {
-					group.addTask { try await getUpdatedUserCacheData(userID) }
-				}
-				var results = [UserCacheData]()
-				for try await ucd in group {
-					results.append(ucd)
-				}
-				return results
-			}
-
-			let cacheLock = request.application.locks.lock(for: Application.UserCacheLockKey.self)
-			cacheLock.withLock {
-				cacheData.forEach { userCacheData in
-					Application.userCacheStorage.cacheUser(userCacheData)
-				}
-			}
-		}
-
-		private func getUpdatedUserCacheData(_ userID: UUID) async throws -> UserCacheData {
-			async let user = User.query(on: request.db).filter(\.$id == userID)
-				.with(\.$token)
-				.with(\.$roles)
-				.with(\.$muteWords)
-				.first()
-			async let blocks = try request.redis.getBlocks(for: userID)
-			guard let user = try await user else {
-				throw Abort(.internalServerError, reason: "user not found")
-			}
-			let mutewords = user.muteWords.map { $0.word }
-			let cacheData = try await UserCacheData(userID: userID, user: user, blocks: blocks, mutewords: mutewords)
-			return cacheData
+			return try await request.application.updateUsers(uuids)
 		}
 	}
 }

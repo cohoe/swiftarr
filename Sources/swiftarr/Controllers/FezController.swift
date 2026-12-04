@@ -74,6 +74,10 @@ struct FezController: APIRouteCollection {
 		tokenAuthGroup.post(fezIDParam, "unjoin", use: unjoinHandler)
 		tokenAuthGroup.post("post", fezPostIDParam, "delete", use: postDeleteHandler)
 		tokenAuthGroup.delete("post", fezPostIDParam, use: postDeleteHandler)
+		// Reactions use the post's actual feature rather than treating all chats as LFGs.
+		let reactionRoutes = fezRoutes.tokenRoutes()
+		reactionRoutes.post("post", fezPostIDParam, "react", use: fezPostReactHandler)
+		reactionRoutes.post("post", fezPostIDParam, "unreact", use: fezPostUnreactHandler)
 		tokenAuthGroup.post(fezIDParam, "user", userIDParam, "add", use: userAddHandler)
 		tokenAuthGroup.post(fezIDParam, "user", userIDParam, "remove", use: userRemoveHandler)
 		tokenAuthGroup.post(fezIDParam, "update", use: updateHandler).setUsedForPreregistration()
@@ -153,19 +157,17 @@ struct FezController: APIRouteCollection {
 					.fullTextFilter(FriendlyFez.self, \.$info, searchStr)
 			}
 		}
-		let fezCount = try await fezQuery.count()
-		let fezzes = try await fezQuery.sort(\.$startTime, .ascending).sort(\.$title, .ascending)
-			.range(pagination.range).all()
-		let fezDataArray: [FezData] = try fezzes.compactMap { fez in
-			// Fezzes are only 'open' if their waitlist is < 1/2 the size of their capacity. A fez with a max of 10 people
-			// could have a waitlist of 5, then it stops showing up in 'open' searches.
-			if (fez.maxCapacity == 0 || fez.participantArray.count < Int(Double(fez.maxCapacity) * 1.5))
-				&& !fez.participantArray.contains(cacheUser.userID)
-			{
-				return try buildFezData(from: fez, with: nil, for: cacheUser, on: req)
+		// Fezzes are only 'open' if their waitlist is < 1/2 the size of their capacity. A fez with a max of 10 people
+		// could have a waitlist of 5, then it stops showing up in 'open' searches. Eligibility is applied before the
+		// count and page range so the total and page contents only reflect fezzes the user could join.
+		let openFezzes = try await fezQuery.sort(\.$startTime, .ascending).sort(\.$title, .ascending).all()
+			.filter { fez in
+				(fez.maxCapacity == 0 || fez.participantArray.count < Int(Double(fez.maxCapacity) * 1.5))
+					&& !fez.participantArray.contains(cacheUser.userID)
 			}
-			return nil
-		}
+		let fezCount = openFezzes.count
+		let pageFezzes = openFezzes.dropFirst(pagination.start).prefix(pagination.limit)
+		let fezDataArray: [FezData] = try pageFezzes.map { try buildFezData(from: $0, with: nil, for: cacheUser, on: req) }
 		return FezListData(
 			paginator: Paginator(total: fezCount, start: pagination.start, limit: pagination.limit),
 			fezzes: fezDataArray
@@ -232,6 +234,11 @@ struct FezController: APIRouteCollection {
 	/// - Returns: An array of `FezData` containing all the fezzes created by the user.
 	func ownerHandler(_ req: Request) async throws -> FezListData {
 		let urlQuery = try req.query.decode(FezURLQueryStruct.self)
+		return try await getOwnedChats(req, urlQuery: urlQuery)
+	}
+
+	// The bulk of ownerHandler, pulled out so callers can adjust the urlQuery arguments first.
+	func getOwnedChats(_ req: Request, urlQuery: FezURLQueryStruct) async throws -> FezListData {
 		let pagination = urlQuery.pagination
 		let cacheUser = try req.auth.require(UserCacheData.self)
 		let user = try getEffectiveUser(user: cacheUser, req: req)
@@ -468,27 +475,27 @@ struct FezController: APIRouteCollection {
 	/// - Returns: `FezData` containing the updated fez data.
 	func joinHandler(_ req: Request) async throws -> Response {
 		let cacheUser = try req.auth.require(UserCacheData.self)
-		let fez = try await FriendlyFez.findFromParameter(fezIDParam, on: req)
-		switch fez.fezType {
-			case .closed: throw Abort(.badRequest, reason: "Cannot add members to a closed chat")
-			case .open: throw Abort(.badRequest, reason: "Cannot add yourself to a Seamail chat. Ask the chat creator to add you.")
-			case .personalEvent: throw Abort(.badRequest, reason: "Cannot add members to a personal event")
-			case .privateEvent:
-				guard fez.visibility == .unlisted else {
-					throw Abort(.badRequest, reason: "Cannot add yourself to a Private Event. Ask the event creator to add you.")
-				}
-			default: break
-		}
-		guard !fez.participantArray.contains(cacheUser.userID) else {
-			throw Abort(.notFound, reason: "user is already a member of this \(fez.fezType.lfgLabel)")
-		}
-		// respect blocks
-		guard !cacheUser.getBlocks().contains(fez.$owner.id) else {
-			throw Abort(.notFound, reason: "This \(fez.fezType.lfgLabel) is not available")
-		}
-		// add user to both the participantArray and attach a pivot for them.
-		let blocksAndMutes = cacheUser.getBlocks().union(cacheUser.getMutes())
-		let newParticipant = try await req.db.transaction { db -> FezParticipant in
+		let (fez, newParticipant) = try await req.db.transaction { db -> (FriendlyFez, FezParticipant) in 
+			let fez = try await FriendlyFez.findFromParameter(fezIDParam, on: req, inTransaction: db)
+			switch fez.fezType {
+				case .closed: throw Abort(.badRequest, reason: "Cannot add members to a closed chat")
+				case .open: throw Abort(.badRequest, reason: "Cannot add yourself to a Seamail chat. Ask the chat creator to add you.")
+				case .personalEvent: throw Abort(.badRequest, reason: "Cannot add members to a personal event")
+				case .privateEvent:
+					guard fez.visibility == .unlisted else {
+						throw Abort(.badRequest, reason: "Cannot add yourself to a Private Event. Ask the event creator to add you.")
+					}
+				default: break
+			}
+			guard !fez.participantArray.contains(cacheUser.userID) else {
+				throw Abort(.notFound, reason: "user is already a member of this \(fez.fezType.lfgLabel)")
+			}
+			// respect blocks
+			guard !cacheUser.getBlocks().contains(fez.$owner.id) else {
+				throw Abort(.notFound, reason: "This \(fez.fezType.lfgLabel) is not available")
+			}
+			// add user to both the participantArray and attach a pivot for them.
+			let blocksAndMutes = cacheUser.getBlocks().union(cacheUser.getMutes())
 			fez.participantArray.append(cacheUser.userID)
 			try await fez.save(on: db)
 			let newParticipant = try await getUserPivotForAdd(lfg: fez, userID: cacheUser.userID, on: db)
@@ -496,7 +503,7 @@ struct FezController: APIRouteCollection {
 			newParticipant.addedTo = false  // Clear addedTo for voluntary joins (user wasn't added by someone else)
 			newParticipant.hiddenCount = try await fez.$fezPosts.query(on: db).filter(\.$author.$id ~~ blocksAndMutes).count()
 			try await newParticipant.save(on: db)
-			return newParticipant
+			return (fez, newParticipant)
 		}
 		await dispatchEffects(
 			on: req,
@@ -522,26 +529,27 @@ struct FezController: APIRouteCollection {
 	/// - Returns: `FezData` containing the updated fez data.
 	func unjoinHandler(_ req: Request) async throws -> FezData {
 		let cacheUser = try req.auth.require(UserCacheData.self)
-		let fez = try await FriendlyFez.findFromParameter(fezIDParam, on: req)
-		guard fez.fezType != .closed else {
-			throw Abort(.badRequest, reason: "Cannot remove members to a closed chat")
-		}
-		// Don't allow privileged users looking at a privileged mailbox to attempt to remove
-		// the privileged user from a Chat. Without this check their removal action will silently
-		// be a no-op.
-		if cacheUser.accessLevel.hasAccess(.moderator), !fez.participantArray.contains(cacheUser.userID) {
-			throw Abort(.badRequest, reason: "Privileged users cannot leave a chat they are not part of themselves")
-		}
-		// Save a FezEditRecord containing the participant list before removal
-		let fezEdit = try FriendlyFezEdit(fez: fez, editorID: cacheUser.userID)
-		// remove user from participantArray and also remove the pivot.
-		try await req.db.transaction { db in
+		let fez = try await req.db.transaction { db in
+			let fez = try await FriendlyFez.findFromParameter(fezIDParam, on: req, inTransaction: db)
+			guard fez.fezType != .closed else {
+				throw Abort(.badRequest, reason: "Cannot remove members to a closed chat")
+			}
+			// Don't allow privileged users looking at a privileged mailbox to attempt to remove
+			// the privileged user from a Chat. Without this check their removal action will silently
+			// be a no-op.
+			if cacheUser.accessLevel.hasAccess(.moderator), !fez.participantArray.contains(cacheUser.userID) {
+				throw Abort(.badRequest, reason: "Privileged users cannot leave a chat they are not part of themselves")
+			}
+			// Save a FezEditRecord containing the participant list before removal
+			let fezEdit = try FriendlyFezEdit(fez: fez, editorID: cacheUser.userID)
+			// remove user from participantArray and also remove the pivot.
 			try await fezEdit.save(on: db)
 			if let index = fez.participantArray.firstIndex(of: cacheUser.userID) {
 				fez.participantArray.remove(at: index)
 			}
 			try await fez.save(on: db)
 			try await fez.$participants.$pivots.query(on: db).filter(\.$user.$id == cacheUser.userID).delete()
+			return fez
 		}
 		await dispatchEffects(
 			on: req,
@@ -766,6 +774,101 @@ struct FezController: APIRouteCollection {
 			_ = try await subtractNotifications(users: adjustNotificationCountForUsers, type: .chatUnreadMsg(fez.requireID(), fez.fezType), on: req)
 		}
 		return .noContent
+	}
+
+	/// `POST /api/v3/fez/post/ID/react`
+	///
+	/// Adds the `PostReactionData` reaction to a chat post. This endpoint is idempotent.
+	///
+	/// - Throws: 400 error if the reaction is not a single emoji or a custom emoji token, or if the user already has
+	///   `PostReactionData.maxReactionsPerUserPerPost` different reactions on the post. 403 error if user is the post's creator.
+	func fezPostReactHandler(_ req: Request) async throws -> FezPostData {
+		return try await fezPostReactionHandler(req, addsReaction: true) { post, userID, reaction, db in
+			let ownReactions = try await FezPostReaction.query(on: db)
+				.filter(\.$user.$id == userID)
+				.filter(\.$post.$id == post.requireID())
+				.all()
+			guard !ownReactions.contains(where: { $0.emoji == reaction }) else {
+				return false
+			}
+			try PostReactionData.guardBelowReactionLimit(ownReactions.count)
+			let newReaction = try FezPostReaction(userID, post, emoji: reaction)
+			try await newReaction.adoptChipPosition(on: db)
+			try await newReaction.save(on: db)
+			return true
+		}
+	}
+
+	/// `POST /api/v3/fez/post/ID/unreact`
+	///
+	/// Removes the `PostReactionData` reaction from a chat post. This endpoint is idempotent.
+	func fezPostUnreactHandler(_ req: Request) async throws -> FezPostData {
+		return try await fezPostReactionHandler(req, addsReaction: false) { post, userID, reaction, db in
+			guard let existing = try await FezPostReaction.query(on: db)
+				.filter(\.$user.$id == userID)
+				.filter(\.$post.$id == post.requireID())
+				.filter(\.$emoji == reaction)
+				.first()
+			else {
+				return false
+			}
+			try await existing.delete(on: db)
+			return true
+		}
+	}
+
+	/// Checks that the user may react to the post, applies `change` under the post's reaction lock, and returns the
+	/// post with its current reactions. `change` returns whether it altered the reactions; members viewing the chat are
+	/// only sent an update when it did. Only users who may post can add reactions, and not to posts by users they block
+	/// or who block them, but anyone can remove their own.
+	private func fezPostReactionHandler(
+		_ req: Request,
+		addsReaction: Bool,
+		_ change: @escaping @Sendable (FezPost, UUID, String, Database) async throws -> Bool
+	) async throws -> FezPostData {
+		let cacheUser = try req.auth.require(UserCacheData.self)
+		if addsReaction {
+			try cacheUser.guardCanCreateContent(customErrorString: "user cannot add reactions")
+		}
+		let reaction = try req.content.decode(PostReactionData.self).validatedReaction()
+		let post = try await FezPost.findFromParameter(fezPostIDParam, on: req)
+		let fez = try await post.$fez.get(on: req.db)
+		try guardReactionFeature(fez, user: cacheUser)
+		guard userCanViewMemberData(user: cacheUser, fez: fez, on: req) else {
+			throw Abort(.forbidden, reason: "user cannot view this \(fez.fezType.lfgLabel)")
+		}
+		guard post.$author.id != cacheUser.userID else {
+			throw Abort(.forbidden, reason: "user cannot react to own post")
+		}
+		if addsReaction, cacheUser.getBlocks().contains(post.$author.id) {
+			throw Abort(.notFound, reason: "post is not available")
+		}
+		let userID = cacheUser.userID
+		let changed = try await PostReactionTransaction(post).run(on: req.db) { db in
+			try await change(post, userID, reaction, db)
+		}
+		// Each member sees these reactions minus those of the users they block, so the broadcast starts from all
+		// of them.
+		let postID = try post.requireID()
+		let snapshot = try await PostReactionBuilder.fez(postIDs: [postID], hiding: [], on: req)[postID] ?? .init()
+		let visible = snapshot.hiding(cacheUser.getBlocks())
+		let postData = try FezPostData(post: post, author: req.userCache.getHeader(post.$author.id),
+			reactions: visible.reactions, reactionRevision: visible.revision)
+		if changed {
+			await dispatchEffect(on: req) {
+				try await forwardReactionChangeToSockets(fez, post: post, snapshot: snapshot, on: req)
+			}
+		}
+		return postData
+	}
+
+	/// Applies the correct chat feature gate while preserving the existing THO/admin bypass.
+	private func guardReactionFeature(_ fez: FriendlyFez, user: UserCacheData) throws {
+		let feature: SwiftarrFeature =
+			fez.fezType.isSeamailType ? .seamail : (fez.fezType.isPrivateEventType ? .personalevents : .friendlyfez)
+		if Settings.shared.disabledFeatures.isFeatureDisabled(feature), !["THO", "admin"].contains(user.username) {
+			throw Abort(.unavailableForLegalReasons, reason: "This feature has been disabled by the server admins.")
+		}
 	}
 
 	/// `POST /api/v3/fez/post/ID/report`
@@ -1058,8 +1161,9 @@ struct FezController: APIRouteCollection {
 
 	/// `WS /api/v3/fez/:fezID/socket`
 	///
-	/// Opens a websocket to receive updates on the given fez. At the moment there's only 2 messages that the client may receive:
+	/// Opens a websocket to receive post, reaction, and membership updates for the given fez.
 	/// - `SocketFezPostData` - sent when a post is added to the fez.
+	/// - `SocketFezReactionData` - sent when reactions on a post change.
 	/// - `SocketMemberChangeData` - sent when a member joins/leaves the fez.
 	///
 	/// Note that there's a bunch of other state change that can happen with a fez; I haven't built out code to send socket updates for them.
@@ -1103,12 +1207,18 @@ struct FezController: APIRouteCollection {
 			var leafPost = try SocketFezPostData(post: post, author: postAuthor)
 			if userSocket.htmlOutput {
 				struct FezPostContext: Encodable {
+					struct ThreadContext: Encodable {
+						var fezType: FezType
+					}
+					var fez: ThreadContext
 					var userID: UUID
 					var fezPost: SocketFezPostData
 					var showModButton: Bool
+					var reactionActionPrefix: String
 				}
-				let ctx = FezPostContext(userID: userSocket.userID, fezPost: leafPost,
-						showModButton: socketOwner.accessLevel.hasAccess(.moderator) && fez.fezType != .closed)
+				let ctx = FezPostContext(fez: .init(fezType: fez.fezType), userID: userSocket.userID, fezPost: leafPost,
+						showModButton: socketOwner.accessLevel.hasAccess(.moderator) && fez.fezType != .closed,
+						reactionActionPrefix: fez.fezType.sitePostPath)
 				leafPost.html = try await req.view.render("Fez/fezPost", ctx) .flatMapThrowing { postBuffer -> String? in
 					if let data = postBuffer.data.getData(at: 0, length: postBuffer.data.readableBytes),
 							let htmlString = String(data: data, encoding: .utf8) {
@@ -1121,6 +1231,49 @@ struct FezController: APIRouteCollection {
 			if let dataString = String(data: data, encoding: .utf8) {
 				try await userSocket.socket.send(dataString)
 			}
+		}
+	}
+
+	/// Sends a post's reactions to members currently viewing the chat, each without the reactions of users they block.
+	func forwardReactionChangeToSockets(_ fez: FriendlyFez, post: FezPost, snapshot: PostReactionBuilder.Snapshot,
+		on req: Request) async throws
+	{
+		let postID = try post.requireID()
+		let author = try req.userCache.getHeader(post.$author.id)
+		let sockets = try await req.webSocketStore.getChatSockets(fez.requireID())
+		for userSocket in sockets {
+			guard let socketOwner = req.userCache.getUser(userSocket.userID),
+				userCanViewMemberData(user: socketOwner, fez: fez, on: req),
+				!(socketOwner.getBlocks().contains(author.userID) || socketOwner.getMutes().contains(author.userID))
+			else { continue }
+			let visible = snapshot.hiding(socketOwner.getBlocks())
+			var payload = SocketFezReactionData(postID: postID, reactions: visible.reactions,
+				reactionRevision: visible.revision)
+			if userSocket.htmlOutput {
+				struct ReactionFragmentContext: Encodable {
+					var reactions: [ReactionData]
+					var userID: UUID
+					var author: UserHeader
+					var postID: Int
+					var reactionActionPrefix: String
+				}
+				payload.html = try await req.view.render(
+					"Fez/fezPostReactions",
+					ReactionFragmentContext(reactions: visible.reactions, userID: userSocket.userID,
+						author: author, postID: postID,
+						reactionActionPrefix: fez.fezType.sitePostPath)
+				).flatMapThrowing { rendered -> String in
+					guard let data = rendered.data.getData(at: 0, length: rendered.data.readableBytes),
+						let html = String(data: data, encoding: .utf8)
+					else {
+						throw Abort(.internalServerError, reason: "Unable to render reaction fragment")
+					}
+					return html
+				}.get()
+			}
+			let data = try JSONEncoder().encode(payload)
+			guard let dataString = String(data: data, encoding: .utf8) else { continue }
+			try await userSocket.socket.send(dataString)
 		}
 	}
 
@@ -1608,6 +1761,19 @@ extension FezController {
 		return fezData
 	}
 
+	/// Builds one chat post response with the reactions `user` can see.
+	private func buildFezPostData(_ post: FezPost, for user: UserCacheData, on req: Request) async throws -> FezPostData {
+		let postID = try post.requireID()
+		let reactionData =
+			try await PostReactionBuilder.fez(postIDs: [postID], hiding: user.getBlocks(), on: req)[postID] ?? .init()
+		return try FezPostData(
+			post: post,
+			author: req.userCache.getHeader(post.$author.id),
+			reactions: reactionData.reactions,
+			reactionRevision: reactionData.revision
+		)
+	}
+
 	// Remember that there can be posts by authors who are not currently participants.
 	func buildPostsForFez(_ fez: FriendlyFez, pivot: FezParticipant?, on req: Request, 
 		user: UserCacheData, as effectiveUser: UserCacheData) async throws -> ([FezPostData], Paginator)
@@ -1635,7 +1801,18 @@ extension FezController {
 			.sort(\.$createdAt, .ascending)
 			.range(boundedPagination.range)
 			.all()
-		let postDatas = try posts.map { try FezPostData(post: $0, author: req.userCache.getHeader($0.$author.id)) }
+		let postIDs = try posts.map { try $0.requireID() }
+		let postReactionMap = try await PostReactionBuilder.fez(postIDs: postIDs, hiding: user.getBlocks(), on: req)
+		let postDatas = try posts.map { post in
+			let postID = try post.requireID()
+			let reactionData = postReactionMap[postID] ?? .init()
+			return try FezPostData(
+				post: post,
+				author: req.userCache.getHeader(post.$author.id),
+				reactions: reactionData.reactions,
+				reactionRevision: reactionData.revision
+			)
+		}
 		let paginator = Paginator(
 			total: fez.postCount - hiddenCount,
 			start: boundedPagination.start,

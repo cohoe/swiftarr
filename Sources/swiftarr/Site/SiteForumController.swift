@@ -285,9 +285,10 @@ struct SiteForumController: SiteControllerUtils {
 		privateRoutes.post("forumpost", postIDParam, "laugh", use: forumPostLaughActionHandler)
 		privateRoutes.post("forumpost", postIDParam, "love", use: forumPostLoveActionHandler)
 		privateRoutes.post("forumpost", postIDParam, "unreact", use: forumPostUnreactActionHandler)
-		privateRoutes.delete("forumpost", postIDParam, "like", use: forumPostUnreactActionHandler)
-		privateRoutes.delete("forumpost", postIDParam, "laugh", use: forumPostUnreactActionHandler)
-		privateRoutes.delete("forumpost", postIDParam, "love", use: forumPostUnreactActionHandler)
+		privateRoutes.post("forumpost", postIDParam, "react", use: forumPostCustomReactActionHandler)
+		privateRoutes.delete("forumpost", postIDParam, "like", use: forumPostUnlikeActionHandler)
+		privateRoutes.delete("forumpost", postIDParam, "laugh", use: forumPostUnlaughActionHandler)
+		privateRoutes.delete("forumpost", postIDParam, "love", use: forumPostUnloveActionHandler)
 
 		privateRoutes.get("forums", categoryIDParam, "createForum", use: forumCreateViewHandler)
 		privateRoutes.on(.POST, "forums", categoryIDParam, "createForum", body: .collect(maxSize: ByteCount(value: Settings.shared.imageMaxBodySize)), use: forumCreateForumPostHandler)
@@ -316,6 +317,11 @@ struct SiteForumController: SiteControllerUtils {
 		privateRoutes.get("forumpost", "edit", postIDParam, use: forumPostEditPageHandler)
 		privateRoutes.on(.POST, "forumpost", "edit", postIDParam, body: .collect(maxSize: ByteCount(value: Settings.shared.imageMaxBodySize)), use: forumPostEditPostHandler)
 		privateRoutes.post("forumpost", postIDParam, "delete", use: forumPostDeleteHandler)
+		// The Preview button reads errors as JSON, like the post form's other AJAX calls. Posts are limited by character
+		// count, not bytes, and form encoding sends each UTF-8 byte of a non-ASCII character as 3 bytes, so 1mb fits 2048
+		// characters of up to 170 UTF-8 bytes each (emoji sequences, letters with many combining accents).
+		privateRoutes.on(.POST, "forumpost", "preview", body: .collect(maxSize: "1mb"), use: forumPostPreviewHandler)
+			.setErrorSchemeOverride(htmlErrors: false)
 		privateRoutes.get("forumpost", "report", postIDParam, use: forumPostReportPageHandler)
 		privateRoutes.post("forumpost", "report", postIDParam, use: forumPostReportPostHandler)
 		privateRoutes.get("forumpost", postIDParam, "details", use: forumGetPostDetails)
@@ -499,12 +505,22 @@ struct SiteForumController: SiteControllerUtils {
 
 	//	GET /forum/:forum_ID
 	//
-	// Shows an individual forum thread
+	// Shows an individual forum thread.
+	//
+	// With `?post=:post_ID`, shows the regular page of the thread that contains that post, so the page boundaries
+	// match the thread's normal paginator. Link with a `#post-:post_ID` fragment to scroll to the post on that page.
 	func forumThreadPageHandler(_ req: Request) async throws -> View {
 		guard let forumID = req.parameters.get(forumIDParam.paramString)?.percentEncodeFilePathEntry() else {
 			throw "Invalid forum category ID"
 		}
-		let response = try await apiQuery(req, endpoint: "/forum/\(forumID)")
+		let response: ClientResponse
+		if let postID = req.query[Int.self, at: "post"] {
+			let endpoint = try await pageContainingPostEndpoint(forumID: forumID, postID: postID, on: req)
+			response = try await apiQuery(req, endpoint: endpoint, passThroughQuery: false)
+		}
+		else {
+			response = try await apiQuery(req, endpoint: "/forum/\(forumID)")
+		}
 		let forum = try response.content.decode(ForumData.self)
 		let catResponse = try await apiQuery(req, endpoint: "/forum/categories?cat=\(forum.categoryID)", passThroughQuery: false)
 		let cats = try catResponse.content.decode([CategoryData].self)
@@ -514,6 +530,23 @@ struct SiteForumController: SiteControllerUtils {
 
 		let ctx = try ForumPageContext(req, forum: forum, cat: cats, pinnedPosts: pinnedPosts)
 		return try await req.view.render("Forums/forum", ctx)
+	}
+
+	// Returns the API endpoint for the page of the forum that contains the given post, aligned to the page size the
+	// request asks for. The API's `startPost` gives the post's index among the posts this user can see; asking for
+	// a single post keeps that lookup from marking more of the thread as read than the page that is then shown.
+	func pageContainingPostEndpoint(forumID: String, postID: Int, on req: Request) async throws -> String {
+		let limit = Pagination(on: req, maxPageSize: Settings.shared.maximumForumPosts).limit
+		let locateResponse = try await apiQuery(
+			req,
+			endpoint: "/forum/\(forumID)?startPost=\(postID)&limit=1",
+			passThroughQuery: false
+		)
+		let located = try locateResponse.content.decode(ForumData.self).paginator
+		// A hidden or deleted post after every visible post would otherwise land on an empty page past the end.
+		let lastPageStart = (max(located.total - 1, 0) / limit) * limit
+		let pageStart = min((located.start / limit) * limit, lastPageStart)
+		return "/forum/\(forumID)?start=\(pageStart)&limit=\(limit)"
 	}
 
 	//	GET /forum/containingpost/:post_ID
@@ -710,7 +743,40 @@ struct SiteForumController: SiteControllerUtils {
 		return try await forumPostPostReactionHandler(req, reactionType: "love")
 	}
 	func forumPostUnreactActionHandler(_ req: Request) async throws -> PostData {
-		return try await forumPostPostReactionHandler(req, reactionType: "unreact")
+		return try await forumPostCustomReactionHandler(req, reactionType: "unreact")
+	}
+	/// Removes the legacy LikeType reaction from a forum post.
+	func forumPostUnlikeActionHandler(_ req: Request) async throws -> PostData {
+		return try await forumPostLegacyUnreactHandler(req, reactionType: "like")
+	}
+	/// Removes the legacy LikeType reaction from a forum post.
+	func forumPostUnlaughActionHandler(_ req: Request) async throws -> PostData {
+		return try await forumPostLegacyUnreactHandler(req, reactionType: "laugh")
+	}
+	/// Removes the legacy LikeType reaction from a forum post.
+	func forumPostUnloveActionHandler(_ req: Request) async throws -> PostData {
+		return try await forumPostLegacyUnreactHandler(req, reactionType: "love")
+	}
+	/// Adds an explicitly selected Unicode or custom emoji reaction to a forum post.
+	func forumPostCustomReactActionHandler(_ req: Request) async throws -> PostData {
+		return try await forumPostCustomReactionHandler(req, reactionType: "react")
+	}
+	/// Forwards a JSON reaction payload from the site UI to the API.
+	func forumPostCustomReactionHandler(_ req: Request, reactionType: String) async throws -> PostData {
+		guard let postID = req.parameters.get(postIDParam.paramString)?.percentEncodeFilePathEntry() else {
+			throw Abort(.badRequest, reason: "Missing post_id parameter.")
+		}
+		let reaction = try req.content.decode(PostReactionData.self)
+		let response = try await apiQuery(req, endpoint: "/forum/post/\(postID)/\(reactionType)", method: .POST, encodeContent: reaction)
+		return try response.content.decode(PostData.self)
+	}
+	/// Forwards a legacy LikeType removal to its backwards-compatible API route.
+	func forumPostLegacyUnreactHandler(_ req: Request, reactionType: String) async throws -> PostData {
+		guard let postID = req.parameters.get(postIDParam.paramString)?.percentEncodeFilePathEntry() else {
+			throw Abort(.badRequest, reason: "Missing post_id parameter.")
+		}
+		let response = try await apiQuery(req, endpoint: "/forum/post/\(postID)/\(reactionType)", method: .DELETE)
+		return try response.content.decode(PostData.self)
 	}
 
 	func forumPostPostReactionHandler(_ req: Request, reactionType: String) async throws -> PostData {
@@ -764,6 +830,23 @@ struct SiteForumController: SiteControllerUtils {
 		let postContent = postStruct.buildPostContentData()
 		try await apiQuery(req, endpoint: "/forum/post/\(postID)/update", method: .POST, encodeContent: postContent)
 		return .created
+	}
+
+	// POST /forumpost/preview
+	//
+	// Renders the `postText` form field the way a forum post displays it, without posting anything. The post form's
+	// Preview button shows the result above the form.
+	func forumPostPreviewHandler(_ req: Request) async throws -> View {
+		struct PreviewFormContent: Decodable {
+			let postText: String?
+		}
+		struct ForumPostPreviewContext: Encodable {
+			let text: String
+			let isEmpty: Bool
+		}
+		let text = try req.content.decode(PreviewFormContent.self).postText ?? ""
+		let ctx = ForumPostPreviewContext(text: text, isEmpty: text.allSatisfy(\.isWhitespace))
+		return try await req.view.render("Forums/forumPostPreview", ctx)
 	}
 
 	// POST /forumpost/:forumpost_ID/delete

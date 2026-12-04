@@ -40,6 +40,23 @@ struct AdminController: APIRouteCollection {
 
 		ttAuthGroup.get("serversettings", use: settingsHandler)
 		ttAuthGroup.get("rollup", use: serverRollupCounts)
+		ttAuthGroup.get("auditlog", use: auditLogHandler)
+
+		// Moderator management, TwitarrTeam and above. Note that there's several promote methods that promote to different
+		// access levels, but only one demote, that returns the user to Verified. The handlers enforce that callers can only promote
+		// to, or demote from, a staff level at or below their own (`UserAccessLevel.canManageStaffLevel`).
+		ttAuthGroup.get("moderators", use: getModeratorsHandler)
+		ttAuthGroup.get("twitarrteam", use: getTwitarrTeamHandler)
+		ttAuthGroup.get("tho", use: getTHOHandler)
+		ttAuthGroup.post("twitarrteam", "promote", userIDParam, use: makeTwitarrTeamHandler)
+		ttAuthGroup.post("tho", "promote", userIDParam, use: makeTHOHandler)
+		ttAuthGroup.post("moderator", "promote", userIDParam, use: makeModeratorHandler)
+		ttAuthGroup.post("user", "demote", userIDParam, use: demoteToVerifiedHandler)
+
+		// User Role management, TwitarrTeam and above
+		ttAuthGroup.get("userroles", userRoleParam, use: getUsersWithRole)
+		ttAuthGroup.post("userroles", userRoleParam, "addrole", userIDParam, use: addRoleForUser)
+		ttAuthGroup.post("userroles", userRoleParam, "removerole", userIDParam, use: removeRoleForUser)
 
 		ttAuthGroup.post("notifications", "reload", use: triggerConsistencyJobHandler)
 		ttAuthGroup.post("authratelimits", "clear", use: clearAuthRateLimitsHandler)
@@ -56,23 +73,6 @@ struct AdminController: APIRouteCollection {
 		ttAuthGroup.get("dailytheme", "schedule", "verify", use: dailyThemeScheduleVerifyHandler).setUsedForPreregistration()
 		ttAuthGroup.post("dailytheme", "schedule", "apply", use: dailyThemeScheduleApplyHandler).setUsedForPreregistration()
 
-		// endpoints available for THO and Admin only
-		let thoAuthGroup = adminRoutes.tokenRoutes(minAccess: .tho)
-
-		// Note that there's several promote method that promote to different access levels, but
-		// only one demote, that returns the user to Verified.
-		thoAuthGroup.get("moderators", use: getModeratorsHandler)
-		thoAuthGroup.get("twitarrteam", use: getTwitarrTeamHandler)
-		thoAuthGroup.get("tho", use: getTHOHandler)
-		thoAuthGroup.post("moderator", "promote", userIDParam, use: makeModeratorHandler)
-		thoAuthGroup.post("twitarrteam", "promote", userIDParam, use: makeTwitarrTeamHandler)
-		thoAuthGroup.post("user", "demote", userIDParam, use: demoteToVerifiedHandler)
-
-		// User Role management
-		thoAuthGroup.get("userroles", userRoleParam, use: getUsersWithRole)
-		thoAuthGroup.post("userroles", userRoleParam, "addrole", userIDParam, use: addRoleForUser)
-		thoAuthGroup.post("userroles", userRoleParam, "removerole", userIDParam, use: removeRoleForUser)
-
 		// Routes that only the Admin account can access
 		let adminAuthGroup = adminRoutes.tokenRoutes(minAccess: .admin)
 		adminAuthGroup.post("serversettings", "update", use: settingsUpdateHandler)
@@ -81,9 +81,6 @@ struct AdminController: APIRouteCollection {
 		adminAuthGroup.on(.POST, "bulkuserfile", "upload", body: .stream,  use: userfileUploadPostHandler)
 		adminAuthGroup.get("bulkuserfile", "verify", use: userfileVerificationHandler)
 		adminAuthGroup.get("bulkuserfile", "update", "apply", use: userfileApplyHandler)
-
-		// Only admin may promote to THO
-		adminAuthGroup.post("tho", "promote", userIDParam, use: makeTHOHandler)
 	}
 
 	// MARK: - Client Apps
@@ -139,7 +136,8 @@ struct AdminController: APIRouteCollection {
 	func clientAppUpdateHandler(_ req: Request) async throws -> Response {
 		let data = try ValidatingJSONDecoder().decode(ClientAppUploadData.self, fromBodyOf: req)
 		let app = try await ClientApp.findFromParameter(clientAppIDParam, on: req)
-		try await withProcessedImages(data.image.map { [$0] } ?? [], usage: .clientApp, maxImages: 1, on: req) { filenames in
+		try await withProcessedImages(data.image.map { [$0] } ?? [], usage: .clientApp, maxImages: 1,
+				existing: app.image.map { [$0] } ?? [], on: req) { filenames in
 			app.name = data.name
 			app.appDescription = data.description
 			app.image = filenames.first
@@ -206,7 +204,8 @@ struct AdminController: APIRouteCollection {
 		try user.guardCanCreateContent(customErrorString: "user cannot add daily themes")
 		let data = try ValidatingJSONDecoder().decode(DailyThemeUploadData.self, fromBodyOf: req)
 		let dailyTheme = try await DailyTheme.findFromParameter(dailyThemeIDParam, on: req)
-		try await withProcessedImages(data.image != nil ? [data.image!] : [], usage: .dailyTheme, on: req) { filenames in
+		try await withProcessedImages(data.image != nil ? [data.image!] : [], usage: .dailyTheme,
+				existing: dailyTheme.image.map { [$0] } ?? [], on: req) { filenames in
 			dailyTheme.title = data.title
 			dailyTheme.info = data.info
 			dailyTheme.image = filenames.isEmpty ? nil : filenames[0]
@@ -290,7 +289,17 @@ struct AdminController: APIRouteCollection {
 	/// - Throws: A 5xx response should be reported as a likely bug, please and thank you.
 	/// - Returns: `HTTP 200 OK` if the settings were updated.
 	func settingsUpdateHandler(_ req: Request) async throws -> HTTPStatus {
+		let cacheUser = try req.auth.require(UserCacheData.self)
 		let data = try ValidatingJSONDecoder().decode(SettingsUpdateData.self, fromBodyOf: req)
+		// Checked before anything is applied, so a bad time doesn't leave the other settings half-updated.
+		if let hour = data.dailyReportEndHour, !(0...23).contains(hour) {
+			throw Abort(.badRequest, reason: "dailyReportEndHour must be between 0 and 23.")
+		}
+		if let minute = data.dailyReportEndMinute, !(0...59).contains(minute) {
+			throw Abort(.badRequest, reason: "dailyReportEndMinute must be between 0 and 59.")
+		}
+		let settingsBefore = SettingsAdminData(Settings.shared).auditSnapshot()
+		let disabledBefore = Settings.shared.disabledFeatures.value
 		if let value = data.minUserAccessLevel, let level = UserAccessLevel(fromRawString: value),
 				[.banned, .moderator, .twitarrteam, .tho, .admin].contains(level) {
 			Settings.shared.minAccessLevel = level
@@ -321,6 +330,12 @@ struct AdminController: APIRouteCollection {
 		}
 		if let value = data.photostreamUploadRateLimit {
 			Settings.shared.photostreamUploadRateLimit = value
+		}
+		if let value = data.dailyReportEndHour {
+			Settings.shared.dailyReportEndHour = value
+		}
+		if let value = data.dailyReportEndMinute {
+			Settings.shared.dailyReportEndMinute = value
 		}
 		if let value = data.authRateLimitEnabled {
 			Settings.shared.authRateLimitEnabled = value
@@ -385,7 +400,85 @@ struct AdminController: APIRouteCollection {
 		}
 		Settings.shared.disabledFeatures = DisabledFeaturesGroup(value: localDisables)
 		try await Settings.shared.storeSettings(on: req)
+		await logSettingsChanges(settingsBefore: settingsBefore, disabledBefore: disabledBefore, by: cacheUser, on: req)
 		return .ok
+	}
+
+	/// Writes a `settingsChanged` audit entry if the settings update changed anything. The settings are already stored by this point, so a failure to
+	/// log is reported but doesn't fail the request--the admin would just retry a change that already happened.
+	private func logSettingsChanges(
+		settingsBefore: [String: String],
+		disabledBefore: [SwiftarrClientApp: Set<SwiftarrFeature>],
+		by user: UserCacheData,
+		on req: Request
+	) async {
+		var details: [String: String] = [:]
+		let settingsAfter = SettingsAdminData(Settings.shared).auditSnapshot()
+		for (key, after) in settingsAfter where settingsBefore[key] != after {
+			details[key] = "\(settingsBefore[key] ?? "") -> \(after)"
+		}
+		var newlyDisabled: [String] = []
+		var newlyEnabled: [String] = []
+		let disabledAfter = Settings.shared.disabledFeatures.value
+		for app in Set(disabledBefore.keys).union(disabledAfter.keys) {
+			let before = disabledBefore[app] ?? []
+			let after = disabledAfter[app] ?? []
+			newlyDisabled += after.subtracting(before).map { "\(app.rawValue):\($0.rawValue)" }
+			newlyEnabled += before.subtracting(after).map { "\(app.rawValue):\($0.rawValue)" }
+		}
+		if !newlyDisabled.isEmpty {
+			details["featuresDisabled"] = newlyDisabled.sorted().joined(separator: ", ")
+		}
+		if !newlyEnabled.isEmpty {
+			details["featuresEnabled"] = newlyEnabled.sorted().joined(separator: ", ")
+		}
+		guard !details.isEmpty else {
+			return
+		}
+		do {
+			try await AuditLogEntry.record(.settingsChanged, subject: "settings", actor: user.userID, details: details, on: req.db)
+		}
+		catch {
+			req.logger.error("Failed to write settings change to the audit log: \(error)")
+		}
+	}
+
+	/// `GET /api/v3/admin/auditlog`
+	///
+	/// Returns entries from the audit log (settings and feature-flag changes, auto-quarantines, role grants and revokes, auth rate limit clears), newest first.
+	/// TwitarrTeam and above. Moderator actions and Community Support actions have their own logs.
+	///
+	/// **URL Query Parameters:**
+	/// * `?since=DATE` - only entries at or after this time (ISO 8601).
+	/// * `?until=DATE` - only entries before this time.
+	/// * `?type=STRING` - only entries of this `AuditEventType`. May be repeated.
+	/// * `?start=INT`, `?limit=INT` - pagination, limit 1-200, default 50.
+	///
+	/// - Returns: `Paginated<AuditLogEntryData>`
+	func auditLogHandler(_ req: Request) async throws -> Paginated<AuditLogEntryData> {
+		let pagination = Pagination(on: req, maxPageSize: 200)
+		let query = AuditLogEntry.query(on: req.db)
+		if let since = req.query[Date.self, at: "since"] {
+			query.filter(\.$createdAt >= since)
+		}
+		if let until = req.query[Date.self, at: "until"] {
+			query.filter(\.$createdAt < until)
+		}
+		if let typeStrings = req.query[[String].self, at: "type"]?.filter({ !$0.isEmpty }), !typeStrings.isEmpty {
+			let types = try typeStrings.map { str -> AuditEventType in
+				guard let type = AuditEventType(rawValue: str) else {
+					throw Abort(.badRequest, reason: "Unknown audit event type '\(str)'.")
+				}
+				return type
+			}
+			query.filter(\.$eventType ~~ types)
+		}
+		let total = try await query.count()
+		let entries = try await query.copy().sort(\.$createdAt, .descending).range(pagination.range).all()
+		return Paginated(
+			items: try entries.map { try AuditLogEntryData($0, on: req) },
+			paginator: Paginator(total: total, start: pagination.start, limit: pagination.limit)
+		)
 	}
 
 	/// `GET /api/v3/admin/timezonechanges`
@@ -495,6 +588,7 @@ struct AdminController: APIRouteCollection {
 		let cacheUser = try req.auth.require(UserCacheData.self)
 		try cacheUser.guardCanManageAccounts()
 		let user = try await User.findFromParameter(userIDParam, on: req)
+		try cacheUser.guardCanManageAccounts(try await user.allAccounts(on: req.db))
 		await user.logIfModeratorAction(.regCodeViewed, user: cacheUser, on: req)
 		return try await registrationCodeUserData(for: user, on: req)
 	}
@@ -513,6 +607,7 @@ struct AdminController: APIRouteCollection {
 		try cacheUser.guardCanManageAccounts()
 		let user = try await User.findFromParameter(userIDParam, on: req)
 		let allAccounts = try await user.allAccounts(on: req.db)
+		try cacheUser.guardCanManageAccounts(allAccounts)
 		for account in allAccounts {
 			account.unlockVerification()
 			try await account.save(on: req.db)
@@ -584,7 +679,7 @@ struct AdminController: APIRouteCollection {
 	// MARK: - Promote/Demote
 	/// `GET /api/v3/admin/moderators`
 	///
-	///  Returns a list of all site moderators. Only THO and above may call this method.
+	///  Returns a list of all site moderators. Only TwitarrTeam and above may call this method.
 	///
 	/// - Returns: Array of `UserHeader`.
 	func getModeratorsHandler(_ req: Request) async throws -> [UserHeader] {
@@ -594,14 +689,15 @@ struct AdminController: APIRouteCollection {
 
 	/// `POST /api/v3/admin/moderator/promote/:user_id`
 	///
-	/// Makes the target user a moderator. Only admins may call this method. The user must have an access level of `.verified` and not
+	/// Makes the target user a moderator. Only TwitarrTeam and above may call this method. The user must have an access level of `.verified` and not
 	/// be temp-quarantined. Unlike the Moderator method that sets access levels, mod promotion only affects the requested account, not
 	/// other sub-accounts held by the same user.
 	///
-	/// - Throws: badRequest if the target user isn't verified, or if they're temp quarantined.
+	/// - Throws: forbidden if the caller's access level is below the level being granted; badRequest if the target user isn't verified, or if they're temp quarantined.
 	/// - Returns: 200 OK if the user was made a mod.
 	func makeModeratorHandler(_ req: Request) async throws -> HTTPStatus {
-		let moderator = try req.auth.require(UserCacheData.self)
+		let actor = try req.auth.require(UserCacheData.self)
+		try guardCanManageStaffLevel(actor, .moderator)
 		let targetUser = try await User.findFromParameter(userIDParam, on: req)
 		try guardNotSpecialAccount(targetUser)
 		if targetUser.accessLevel == .moderator {
@@ -618,22 +714,20 @@ struct AdminController: APIRouteCollection {
 				throw Abort(.badRequest, reason: "Temp Quarantined users may not be promoted to moderators.")
 			}
 		}
-		targetUser.accessLevel = .moderator
-		try await targetUser.save(on: req.db)
-		try await req.userCache.updateUser(targetUser.requireID())
-		await targetUser.logIfModeratorAction(.accessLevelModerator, user: moderator, on: req)
+		try await setStaffAccessLevel(.moderator, for: targetUser, by: actor, on: req)
 		return .ok
 	}
 
 	/// `POST /api/v3/admin/user/demote/:user_id`
 	///
 	/// Sets the target user's accessLevel to `.verified` if it was `.moderator`, `.twitarrteam`, or `.tho`.
-	/// Must be THO or higher to call any of these; must be admin to demote THO users.
+	/// Must be TwitarrTeam or higher to call this. Callers may only demote users at or below their own access level, so TwitarrTeam
+	/// can demote moderators and TwitarrTeam members but not THO, and THO can demote THO.
 	///
-	/// - Throws: badRequest if the target user isn't a mod.
+	/// - Throws: forbidden if the target user's access level is above the caller's; badRequest if the target user isn't a mod.
 	/// - Returns: 200 OK if the user was demoted successfully.
 	func demoteToVerifiedHandler(_ req: Request) async throws -> HTTPStatus {
-		let moderator = try req.auth.require(UserCacheData.self)
+		let actor = try req.auth.require(UserCacheData.self)
 		let targetUser = try await User.findFromParameter(userIDParam, on: req)
 		guard targetUser.accessLevel >= .moderator else {
 			throw Abort(
@@ -641,19 +735,17 @@ struct AdminController: APIRouteCollection {
 				reason: "User is not at moderator/twitarrteam/THO level: cannot demote to verified."
 			)
 		}
+		try guardCanManageStaffLevel(actor, targetUser.accessLevel)
 		try guardNotSpecialAccount(targetUser)
-		targetUser.accessLevel = .verified
-		try await targetUser.save(on: req.db)
-		try await req.userCache.updateUser(targetUser.requireID())
+		try await setStaffAccessLevel(.verified, for: targetUser, by: actor, on: req)
 		// Moderator/TwitarrTeam access is what let them read the shared mailboxes.
 		try await FezController().removeStaleMailboxPivots(for: targetUser.requireID(), on: req)
-		await targetUser.logIfModeratorAction(.accessLevelVerified, user: moderator, on: req)
 		return .ok
 	}
 
 	/// `GET /api/v3/admin/twitarrteam`
 	///
-	///  Returns a list of all TwitarrTeam members. Only THO and above may call this method.
+	///  Returns a list of all TwitarrTeam members. Only TwitarrTeam and above may call this method.
 	///
 	/// - Returns: Array of `UserHeader`.
 	func getTwitarrTeamHandler(_ req: Request) async throws -> [UserHeader] {
@@ -663,13 +755,14 @@ struct AdminController: APIRouteCollection {
 
 	/// `POST /api/v3/admin/twitarrteam/promote/:user_id`
 	///
-	/// Makes the target user a member of TwitarrTeam. Only admins may call this method. The user must have an access level of `.verified` and not
+	/// Makes the target user a member of TwitarrTeam. Only TwitarrTeam and above may call this method. The user must have an access level of `.verified` and not
 	/// be temp-quarantined.
 	///
-	/// - Throws: badRequest if the target user isn't verified, or if they're temp quarantined.
-	/// - Returns: 200 OK if the user was made a mod.
+	/// - Throws: forbidden if the caller's access level is below the level being granted; badRequest if the target user isn't verified, or if they're temp quarantined.
+	/// - Returns: 200 OK if the user was made a member of TwitarrTeam.
 	func makeTwitarrTeamHandler(_ req: Request) async throws -> HTTPStatus {
-		let moderator = try req.auth.require(UserCacheData.self)
+		let actor = try req.auth.require(UserCacheData.self)
+		try guardCanManageStaffLevel(actor, .twitarrteam)
 		let targetUser = try await User.findFromParameter(userIDParam, on: req)
 		try guardNotSpecialAccount(targetUser)
 		if targetUser.accessLevel == .twitarrteam {
@@ -686,16 +779,13 @@ struct AdminController: APIRouteCollection {
 				throw Abort(.badRequest, reason: "Temp Quarantined users may not be promoted to twitarrteam.")
 			}
 		}
-		targetUser.accessLevel = .twitarrteam
-		try await targetUser.save(on: req.db)
-		try await req.userCache.updateUser(targetUser.requireID())
-		await targetUser.logIfModeratorAction(.accessLevelTwitarrTeam, user: moderator, on: req)
+		try await setStaffAccessLevel(.twitarrteam, for: targetUser, by: actor, on: req)
 		return .ok
 	}
 
 	/// `GET /api/v3/admin/tho`
 	///
-	///  Returns a list of all users with THO access level. Only THO and Admin may call this method.
+	///  Returns a list of all users with THO access level. Only TwitarrTeam and above may call this method.
 	///
 	///  THO access level lets users promote other users to Modaerator and TwitarrTeam access, and demote to Banned status. THO users can also post notifications
 	///  and set daily themes.
@@ -708,13 +798,14 @@ struct AdminController: APIRouteCollection {
 
 	/// `POST /api/v3/admin/tho/promote/:user_id`
 	///
-	/// Makes the target user a member of THO (The Home Office). Only admins may call this method. The user must have an access level of `.verified` and not
+	/// Makes the target user a member of THO (The Home Office). Only THO and above may call this method. The user must have an access level of `.verified` and not
 	/// be temp-quarantined.
 	///
-	/// - Throws: badRequest if the target user isn't verified, or if they're temp quarantined.
-	/// - Returns: 200 OK if the user was made a mod.
+	/// - Throws: forbidden if the caller's access level is below the level being granted; badRequest if the target user isn't verified, or if they're temp quarantined.
+	/// - Returns: 200 OK if the user was made a member of THO.
 	func makeTHOHandler(_ req: Request) async throws -> HTTPStatus {
-		let moderator = try req.auth.require(UserCacheData.self)
+		let actor = try req.auth.require(UserCacheData.self)
+		try guardCanManageStaffLevel(actor, .tho)
 		let targetUser = try await User.findFromParameter(userIDParam, on: req)
 		try guardNotSpecialAccount(targetUser)
 		if targetUser.accessLevel == .tho {
@@ -731,23 +822,17 @@ struct AdminController: APIRouteCollection {
 				throw Abort(.badRequest, reason: "Temp Quarantined users may not be promoted to THO.")
 			}
 		}
-		targetUser.accessLevel = .tho
-		try await targetUser.save(on: req.db)
-		try await req.userCache.updateUser(targetUser.requireID())
-		await targetUser.logIfModeratorAction(.accessLevelTHO, user: moderator, on: req)
+		try await setStaffAccessLevel(.tho, for: targetUser, by: actor, on: req)
 		return .ok
 	}
 
 	/// `GET /api/v3/admin/userroles/:user_role`
 	///
-	///  Returns a list of all users that have the given role.
+	///  Returns a list of all users that have the given role. Only TwitarrTeam and above may call this method.
 	///
 	/// - Returns: Array of `UserHeader`.
 	func getUsersWithRole(_ req: Request) async throws -> [UserHeader] {
-		guard let parameter = req.parameters.get(userRoleParam.paramString) else {
-			throw Abort(.badRequest, reason: "No UserRoleType found in request.")
-		}
-		let role = try UserRoleType(fromAPIString: parameter)
+		let role = try userRoleFromParameter(req)
 		let userIDsWithRole = try await User.query(on: req.db).join(UserRole.self, on: \User.$id == \UserRole.$user.$id)
 			.filter(UserRole.self, \.$role == role).all(\.$id)
 		return req.userCache.getHeaders(userIDsWithRole)
@@ -755,47 +840,29 @@ struct AdminController: APIRouteCollection {
 
 	/// `POST /api/v3/admin/userroles/:user_id/addrole/:user_role`
 	///
-	/// Adds the given role to the given user's role list. Only THO and above may call this method.
+	/// Adds the given role to the given user's role list. Only TwitarrTeam and above may call this method.
 	///
-	/// - Throws: badRequest if the target user already has the role.
+	/// - Throws: badRequest if the target user already has the role, or isn't a verified user.
 	/// - Returns: 200 OK if the user now has the given role.
 	func addRoleForUser(_ req: Request) async throws -> HTTPStatus {
+		let actor = try req.auth.require(UserCacheData.self)
 		let targetUser = try await User.findFromParameter(userIDParam, on: req)
-		guard let userRoleString = req.parameters.get(userRoleParam.paramString) else {
-			throw Abort(.badRequest, reason: "No UserRoleType found in request.")
-		}
-		let targetUserID = try targetUser.requireID()
-		let role = try UserRoleType(fromAPIString: userRoleString)
-		if let _ = try await UserRole.query(on: req.db).filter(\.$role == role).filter(\.$user.$id == targetUserID)
-			.first()
-		{
-			throw Abort(.badRequest, reason: "User \(targetUser.username) already has role of \(role.label)")
-		}
-		try await UserRole(user: targetUserID, role: role).create(on: req.db)
-		try await req.userCache.updateUser(targetUserID)
+		let role = try userRoleFromParameter(req)
+		try await addUserRole(role, to: targetUser, by: actor, on: req)
 		return .ok
 	}
 
 	/// `POST /api/v3/admin/userroles/:user_id/removerole/:user_role`
 	///
-	/// Removes the given role from the target user's role list. Only THO and above may call this method.
+	/// Removes the given role from the target user's role list. Only TwitarrTeam and above may call this method.
 	///
-	/// - Throws: badRequest if the target user isn't a Karaoke Manager.
-	/// - Returns: 200 OK if the user was demoted successfully.
+	/// - Throws: notFound if the target user doesn't exist.
+	/// - Returns: 200 OK. Does not error if the target user doesn't have the role.
 	func removeRoleForUser(_ req: Request) async throws -> HTTPStatus {
-		guard let userRoleString = req.parameters.get(userRoleParam.paramString) else {
-			throw Abort(.badRequest, reason: "No UserRoleType found in request.")
-		}
-		let role = try UserRoleType(fromAPIString: userRoleString)
-		guard let targetUserIDStr = req.parameters.get(userIDParam.paramString),
-			let targetUserID = UUID(targetUserIDStr)
-		else {
-			throw Abort(.badRequest, reason: "Missing user ID parameter.")
-		}
-		try await UserRole.query(on: req.db).filter(\.$role == role).filter(\.$user.$id == targetUserID).delete()
-		try await req.userCache.updateUser(targetUserID)
-		// The role may have been what let them read a shared mailbox (Community Support).
-		try await FezController().removeStaleMailboxPivots(for: targetUserID, on: req)
+		let actor = try req.auth.require(UserCacheData.self)
+		let role = try userRoleFromParameter(req)
+		let targetUser = try await User.findFromParameter(userIDParam, on: req)
+		try await removeUserRole(role, from: targetUser, by: actor, on: req)
 		return .ok
 	}
 	
@@ -965,6 +1032,8 @@ struct AdminController: APIRouteCollection {
 		let cacheUser = try req.auth.require(UserCacheData.self)
 		let cleared = await AuthRateLimiter.clearAllLockouts(on: req)
 		req.logger.notice("User \(cacheUser.username) (\(cacheUser.userID)) cleared \(cleared) auth rate limit lockouts")
+		try await AuditLogEntry.record(.authRateLimitsCleared, subject: "authratelimits", actor: cacheUser.userID,
+				details: ["cleared": String(cleared)], on: req.db)
 		return AuthRateLimitClearData(clearedCount: cleared)
 	}
 
@@ -1641,6 +1710,11 @@ struct AdminController: APIRouteCollection {
 
 	// Copy an image from the uploaded data bundle to the expected location on the filesystem.
 	func copyImage(_ image: String, verifyOnly: Bool, on req: Request) async throws -> String {
+		// The name comes from the uploaded userfile and is used to build both paths below, so it must not be able to
+		// reach outside either directory.
+		guard isServerImageFilename(image) else {
+			throw Abort(.badRequest, reason: "Invalid image filename")
+		}
 		let archiveSource = try uploadUserDirPath().appendingPathComponent("Twitarr_userfile/userImages", isDirectory: true)
 				.appendingPathComponent(image)
 		let serverImageDestDir = Settings.shared.userImagesRootPath.appendingPathComponent(ImageSizeGroup.full.rawValue)

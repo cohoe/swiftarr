@@ -80,6 +80,8 @@ struct TrunkContext: Encodable {
 	var userIsTHO: Bool
 	var userIsAdmin: Bool
 	var userCanManageAccounts: Bool
+	var userCanManageRoles: Bool  // TwitarrTeam and above.
+	var userCanManageShutternauts: Bool  // TwitarrTeam and above, or Shutternaut Managers.
 	var userCanAccessCommunitySupport: Bool  // On the Community Support team, or TwitarrTeam and above (so THO and admin too).
 	var userRoles: [String]  // Use "contains(trunk.userRoles, "shutternautmanager")" or similar to check
 	var minAccessLevel: String?  // Minimum access required to view Twitarr pages; Value from Settings.
@@ -110,6 +112,8 @@ struct TrunkContext: Encodable {
 			userIsTHO = userAccessLevel.hasAccess(.tho)
 			userIsAdmin = userAccessLevel.hasAccess(.admin)
 			userCanManageAccounts = user.canManageAccounts
+			userCanManageRoles = user.canManageRoles
+			userCanManageShutternauts = user.canManageShutternauts
 			userCanAccessCommunitySupport = user.canAccessCommunitySupport
 			username = user.username
 			userID = user.userID
@@ -122,6 +126,8 @@ struct TrunkContext: Encodable {
 			userIsTHO = false
 			userIsAdmin = false
 			userCanManageAccounts = false
+			userCanManageRoles = false
+			userCanManageShutternauts = false
 			userCanAccessCommunitySupport = false
 			username = ""
 			userID = UUID()
@@ -246,6 +252,8 @@ struct MessagePostContext: Encodable {
 
 	var formAction: String
 	var postSuccessURL: String
+	/// Where the form's Preview button sends the post text to be rendered. Nil if the form has no Preview button.
+	var previewAction: String?
 	var authorName: String?  // Nil if current user is also author. Non-nil therefore implies mod edit.
 	var showForumTitle: Bool = false
 	var onlyShowForumTitle: Bool = false
@@ -256,6 +264,9 @@ struct MessagePostContext: Encodable {
 	var postAsTwitarrTeam: Bool = false
 	var postAsCommunitySupport: Bool = false
 	var postAsUser: String = "self"
+
+	/// The Site route that renders forum post text for the Preview button.
+	static let forumPostPreviewAction = "/forumpost/preview"
 
 	// Used as an parameter to the initializer
 	enum InitType {
@@ -309,6 +320,7 @@ struct MessagePostContext: Encodable {
 		case .forum(let catID):
 			formAction = "/forums/\(catID)/createForum"
 			postSuccessURL = "/forums/\(catID)"
+			previewAction = Self.forumPostPreviewAction
 			showForumTitle = true
 			showModPostOptions = true
 			// Initialize with empty slots based on user role (same as forumPost since creating a forum includes creating the initial post)
@@ -325,6 +337,7 @@ struct MessagePostContext: Encodable {
 		case .forumPost(let forumID):
 			formAction = "/forum/\(forumID)/create"
 			postSuccessURL = "/forum/\(forumID)"
+			previewAction = Self.forumPostPreviewAction
 			showModPostOptions = true
 			// Initialize with empty slots based on user role
 			photoFilenames = Array(repeating: "", count: maxImages)
@@ -336,6 +349,7 @@ struct MessagePostContext: Encodable {
 				photoFilenames.append("")
 			}
 			formAction = "/forumpost/edit/\(withForumPost.postID)"
+			previewAction = Self.forumPostPreviewAction
 			switch editIntent {
 			case .modEdit: postSuccessURL = "/moderate/forumpost/\(withForumPost.postID)"
 			case .normal: postSuccessURL = "/forum/\(withForumPost.forumID)"
@@ -798,6 +812,7 @@ extension SiteControllerUtils {
 	var puzzleIDParam: PathComponent { PathComponent(":puzzle_id") }
 	var eventUIDParam: PathComponent { PathComponent(":event_uid") }
 	var feedbackParam: PathComponent { PathComponent(":event_feedback_id") }
+	var dailyReportParam: PathComponent { PathComponent(":daily_report_id") }
 
 	@discardableResult func apiQuery<EncodableContent: Encodable>(
 		_ req: Request,

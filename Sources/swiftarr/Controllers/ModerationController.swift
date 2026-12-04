@@ -521,7 +521,7 @@ struct ModerationController: APIRouteCollection {
 		}
 		let reports = try await Report.query(on: req.db)
 			.filter(\.$reportType == .quartermasterItem)
-			.filter(\.$reportedID == itemIDString)
+			.filter(\.$reportedID == itemID.uuidString)
 			.sort(\.$createdAt, .descending).all()
 		let edits = try await item.$edits.query(on: req.db).sort(\.$createdAt, .ascending).all()
 		let editData: [QuartermasterEditLogData] = try edits.map { try QuartermasterEditLogData($0, on: req) }
@@ -623,6 +623,9 @@ struct ModerationController: APIRouteCollection {
 			throw Abort(.badRequest, reason: "Request parameter `Moderation_State` is missing.")
 		}
 		let targetUser = try await User.findFromParameter(userIDParam, on: req)
+		guard targetUser.accessLevel.isSubjectToUserModeration else {
+			throw Abort(.badRequest, reason: "You cannot moderate this user's profile.")
+		}
 		try targetUser.moderationStatus.setFromParameterString(modState)
 		try await req.db.transaction { db in
 			try await targetUser.logIfModeratorAction(
@@ -765,8 +768,7 @@ struct ModerationController: APIRouteCollection {
 			throw Abort(.badRequest, reason: "Invalid temp quarantine length.")
 		}
 		let targetUser = try await User.findFromParameter(userIDParam, on: req)
-		guard targetUser.accessLevel < UserAccessLevel.moderator, targetUser.accessLevel != UserAccessLevel.client
-		else {
+		guard targetUser.accessLevel.isSubjectToUserModeration else {
 			throw Abort(.badRequest, reason: "You cannot temp quarantine Target user.")
 		}
 		let allAccounts = try await targetUser.allAccounts(on: req.db)
@@ -857,6 +859,10 @@ struct ModerationController: APIRouteCollection {
 		let songSnippets = try await MKSnippet.query(on: req.db).filter(\.$song.$id == songID).sort(\.$songSnippetIndex)
 			.all()
 		let result = try songSnippets.map {
+			if $0.mediaURL != nil && $0.canonicalMediaURL == nil {
+				let snippetID = try $0.requireID()
+				req.logger.warning("Micro Karaoke snippet \(snippetID) has a media URL that can't be resolved.")
+			}
 			let author = try req.userCache.getHeader($0.$author.id)
 			return try MicroKaraokeSnippetModeration(from: $0, by: author)
 		}

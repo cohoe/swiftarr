@@ -31,6 +31,30 @@ enum ImageSizeGroup: String {
 	case archive = "archive"
 }
 
+/// The error reason shown when an uploaded image exceeds the size limit.
+func imageTooLargeReason(maxBytes: Int) -> String {
+	"Image too large. Size limit is \(maxBytes / (1024 * 1024)) MiB."
+}
+
+/// The extensions image files are stored with. `getImagePath` stores any other extension as "jpg".
+let storedImageExtensions: Set<String> = ["bmp", "gif", "jpg", "png", "tiff", "webp"]
+
+/// The extension an image with extension `ext` is stored with.
+func storedImageExtension(_ ext: String) -> String {
+	storedImageExtensions.contains(ext) ? ext : "jpg"
+}
+
+/// Whether `filename` has the form of a name the server generates for an uploaded image: a UUID plus an extension
+/// images are stored with. Use this before building a file path from a filename that came from outside
+/// the database, such as an import file.
+func isServerImageFilename(_ filename: String) -> Bool {
+	let parts = filename.split(separator: ".", omittingEmptySubsequences: false)
+	guard parts.count == 2, UUID(uuidString: String(parts[0])) != nil else {
+		return false
+	}
+	return storedImageExtension(String(parts[1])) == parts[1]
+}
+
 /// Returns the file system path for the given image filename. Makes sure all image directories in the path exist.
 ///
 /// Currently, this fn returns paths in the form:
@@ -39,10 +63,7 @@ enum ImageSizeGroup: String {
 func getImagePath(for image: String, format: String? = nil, usage: ImageUsage, size: ImageSizeGroup) throws -> URL {
 	let baseImagesDirectory = Settings.shared.userImagesRootPath
 	// Determine format extension to use. Caller can force a format with the 'format' parameter.
-	var imageFormat: String = format ?? URL(fileURLWithPath: image).pathExtension
-	if !(["bmp", "gif", "png", "tiff", "webp"].contains(imageFormat)) {
-		imageFormat = "jpg"
-	}
+	let imageFormat = storedImageExtension(format ?? URL(fileURLWithPath: image).pathExtension)
 
 	// Strip extension and any other gunk off the filename. Eject if two extensions detected (.php.jpg, for example).
 	let noFiletype = URL(fileURLWithPath: image).deletingPathExtension()
@@ -134,8 +155,7 @@ func createThumbnail(from image: SwiftarrImage, to thumbPath: URL, format: Strin
 /// This is synchronous and does blocking file and image work, so request handlers should call it from a thread pool.
 func processImageData(_ data: Data, usage: ImageUsage, logger: Logger) throws -> String {
 	guard data.count < Settings.shared.maxImageSize else {
-		let maxMegabytes = Settings.shared.maxImageSize / 1024 * 1024
-		throw Abort(.badRequest, reason: "Image too large. Size limit is \(maxMegabytes)MB.")
+		throw Abort(.badRequest, reason: imageTooLargeReason(maxBytes: Settings.shared.maxImageSize))
 	}
 	var image = try loadImageFromData(data)
 	var imageWasModified = false
@@ -243,15 +263,16 @@ extension APIRouteCollection {
 	///   - maxImages: Maximum number of images allowed. Defaults to 4 for backward compatibility.
 	///	- req: The incoming `Request`, on which this processing must run.
 	/// - Returns: The generated names of the stored files.
-	func processImages(_ images: [ImageUploadData], usage: ImageUsage, maxImages: Int = 4, on req: Request) async throws -> [String] {
-		return try await processImagesTracked(images, usage: usage, maxImages: maxImages, on: req).filenames
+	func processImages(_ images: [ImageUploadData], usage: ImageUsage, maxImages: Int = 4, existing: [String] = [],
+			on req: Request) async throws -> [String] {
+		return try await processImagesTracked(images, usage: usage, maxImages: maxImages, existing: existing, on: req).filenames
 	}
 
 	/// Like `processImages`, but also reports which of the returned filenames were newly written by this call, as opposed to being
 	/// existing filenames that were passed through. Callers that go on to write the filenames to the database use this to know which
 	/// files to delete if that write fails. If processing fails partway through, files already written by this call are deleted before the error is rethrown.
-	func processImagesTracked(_ images: [ImageUploadData], usage: ImageUsage, maxImages: Int = 4, on req: Request) async throws
-		-> (filenames: [String], created: [String])
+	func processImagesTracked(_ images: [ImageUploadData], usage: ImageUsage, maxImages: Int = 4, existing: [String] = [],
+			on req: Request) async throws -> (filenames: [String], created: [String])
 	{
 		guard images.count <= maxImages else {
 			throw Abort(.badRequest, reason: "Too many image attachments")
@@ -270,6 +291,7 @@ extension APIRouteCollection {
 					}
 				}
 				else if let filename = image.filename, !filename.isEmpty {
+					try guardExistingImage(filename, in: existing)
 					savedImageNames.append(filename)
 				}
 			}
@@ -284,9 +306,9 @@ extension APIRouteCollection {
 	/// Processes the images, then runs `body` with the resulting filenames. `body` should contain the database transaction that stores
 	/// the filenames and nothing that must not be undone--if it throws, the image files this call newly wrote are deleted so a failed
 	/// request leaves nothing on disk. Run side effects that can't be rolled back (notifications, sockets) after this returns.
-	func withProcessedImages<T>(_ images: [ImageUploadData], usage: ImageUsage, maxImages: Int = 4, on req: Request,
-			_ body: ([String]) async throws -> T) async throws -> T {
-		let processed = try await processImagesTracked(images, usage: usage, maxImages: maxImages, on: req)
+	func withProcessedImages<T>(_ images: [ImageUploadData], usage: ImageUsage, maxImages: Int = 4, existing: [String] = [],
+			on req: Request, _ body: ([String]) async throws -> T) async throws -> T {
+		let processed = try await processImagesTracked(images, usage: usage, maxImages: maxImages, existing: existing, on: req)
 		do {
 			return try await body(processed.filenames)
 		}
@@ -308,6 +330,17 @@ extension APIRouteCollection {
 					req.logger.debug("could not delete orphaned image \(filename): \(error)")
 				}
 			}
+		}
+	}
+
+	/// Throws unless `filename` is one of `existing`, the images already on the content being created or edited.
+	///
+	/// Uploads may name an existing image instead of sending image data, so that edits can keep a photo the content
+	/// already has. Any other filename is refused: stored names are later used to build file paths (replacing an image
+	/// archives the old file) and are written into pages, so they must only ever be names the server generated for this content.
+	func guardExistingImage(_ filename: String, in existing: [String?]) throws {
+		guard existing.contains(filename) else {
+			throw Abort(.badRequest, reason: "Image filename doesn't match an image already on this content.")
 		}
 	}
 

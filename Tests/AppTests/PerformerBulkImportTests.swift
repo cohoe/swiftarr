@@ -43,6 +43,8 @@ final class PerformerBulkImportTests: XCTestCase, SwiftarrBaseTest {
 
 	func testSchedUpload_MergeKeepsFieldsSchedDoesNotHave() async throws {
 		try await withApp { app in
+			let restoreImagesRoot = try useTemporaryImagesRoot()
+			defer { restoreImagesRoot() }
 			let suffix = UUID().uuidString.prefix(8).lowercased()
 			let ttToken = try await makeToken(app, username: "perfsched-tt-\(suffix)", accessLevel: .twitarrteam)
 			let verifiedToken = try await makeToken(app, username: "perfsched-v-\(suffix)", accessLevel: .verified)
@@ -59,6 +61,10 @@ final class PerformerBulkImportTests: XCTestCase, SwiftarrBaseTest {
 			performer.officialPerformer = true
 			try await performer.save(on: app.db)
 			let performerID = try performer.requireID()
+			defer {
+				try? await EventPerformer.query(on: app.db).filter(\.$performer.$id == performerID).delete()
+				try? await performer.delete(force: true, on: app.db)
+			}
 
 			try await app.test(.POST, "/api/v3/admin/performer/bulk/sched/upload", headers: headers(verifiedToken),
 					body: try coultonSpeakerData(), afterResponse: { res async throws in
@@ -98,15 +104,14 @@ final class PerformerBulkImportTests: XCTestCase, SwiftarrBaseTest {
 			XCTAssertTrue(updated.yearsAttended.contains(2011))
 			let links = try await EventPerformer.query(on: app.db).filter(\.$performer.$id == performerID).count()
 			XCTAssertEqual(links, 6)
-
-			try await EventPerformer.query(on: app.db).filter(\.$performer.$id == performerID).delete()
-			try await updated.delete(force: true, on: app.db)
 		}
 	}
 
 	// The jococruise.com scraper uploads PerformerData directly; merge mode applies the same way.
 	func testScrapedUpload_MergeAndOverwrite() async throws {
 		try await withApp { app in
+			let restoreImagesRoot = try useTemporaryImagesRoot()
+			defer { restoreImagesRoot() }
 			let suffix = UUID().uuidString.prefix(8).lowercased()
 			let ttToken = try await makeToken(app, username: "perfbulk-tt-\(suffix)", accessLevel: .twitarrteam)
 			try await app.asyncBoot()
@@ -122,6 +127,9 @@ final class PerformerBulkImportTests: XCTestCase, SwiftarrBaseTest {
 			performer.yearsAttended = [2011]
 			performer.officialPerformer = true
 			try await performer.save(on: app.db)
+			defer {
+				try? await performer.delete(force: true, on: app.db)
+			}
 			let performerID = try performer.requireID()
 
 			// Like a jococruise.com scrape: has pronouns, X, and years, but no organization, and a blank bio.
@@ -168,8 +176,6 @@ final class PerformerBulkImportTests: XCTestCase, SwiftarrBaseTest {
 			XCTAssertEqual(updated.bio, "")
 			XCTAssertNil(updated.organization)
 			XCTAssertFalse(updated.yearsAttended.contains(2011))
-
-			try await updated.delete(force: true, on: app.db)
 		}
 	}
 }

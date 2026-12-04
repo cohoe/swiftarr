@@ -326,7 +326,7 @@ additive; the existing count fields are unchanged and are now derived from these
 ## Oct 19, 2026
 
 - Added a Client Apps index (mostly for printed posters):
-  - Open: `GET /api/v3/admin/clients` `GET /api/v3/admin/clients/:client_app_id` 
+  - Open: `GET /api/v3/admin/clients` `GET /api/v3/admin/clients/:client_app_id`
   - TT and above: `POST /api/v3/admin/clients/create`, `POST /api/v3/admin/clients/:client_app_id/update`, `DELETE /api/v3/admin/clients/:client_app_id/update` `DELETE /api/v3/admin/clients/:client_app_id`.
 
 ## Oct 20, 2026
@@ -403,7 +403,34 @@ additive; the existing count fields are unchanged and are now derived from these
 
 - `SocketNotificationData` gains an optional `author: UserHeader`, set for forum mention, alertword, and chat unread message notifications.
 
+## Nov 25, 2026
+
+- `ForumData` gains `readCount`: the number of posts the user had read in the forum before the request, defined the same as `ForumListData.readCount`. `readCount - paginator.start` is the index of the first unread post in `posts`.
+
 ## Nov 27, 2026
 
 - `POST /api/v3/fez/ID/create` now returns "201 Created" instead of "200 OK" if the post was created.
 - `POST /api/v3/fez/ID/create` and `POST /api/v3/forum/ID/create` now support a UUID `idempotencyKey` parameter. If you would retry creating a post on an error (which might happen because the ship's wifi can get flaky in crowded areas), generate a UUID and use it for all retries of the same post. If it's set, creation will return "200 OK" if the post already existed (but with the same content as the 201 respose would have), or "409 Conflict" if you already used that UUID for a different post, or if the post was deleted between original posting and your retry. If you don't set the parameter, you get the old behavior, which is that each attempt might post the same thing.
+
+## Nov 28, 2026
+
+- New Daily Report controller at `/api/v3/admin/dailyreport` (TwitarrTeam and above): list, create (drafts from server data), get, update, regenerate, delete, and a standalone `/html` export. New DTOs `DailyReportCreateData`, `DailyReportUpdateData`, `DailyReportListData`, `DailyReportData`.
+- New `GET /api/v3/admin/auditlog` (TwitarrTeam and above), returning `Paginated<AuditLogEntryData>`; query parameters `since`, `until`, `type`, `start`, `limit`.
+- Admin: `SettingsAdminData` and `SettingsUpdateData` gain `dailyReportEndHour` and `dailyReportEndMinute`, the ship-time cutoff for the default daily report window (default 17:00). Out-of-range values return 400.
+
+## Nov 29, 2026
+
+- User role management is now open to TwitarrTeam and above. `GET /api/v3/admin/userroles/:user_role`, `POST /api/v3/admin/userroles/:user_role/addrole/:user_id`, and `POST /api/v3/admin/userroles/:user_role/removerole/:user_id` previously required THO.
+- `/api/v3/users/userrole/:user_role` (list), `.../addrole/:user_id`, and `.../removerole/:user_id` are now also available to TwitarrTeam and above, in addition to Shutternaut Managers. Still limited to the `shutternaut` role.
+- Role management failures on the `/users/userrole` endpoints now return 403 instead of 400, both for callers who can't manage roles and for roles other than `shutternaut`.
+- Moderator management is now open to TwitarrTeam and above: `GET /api/v3/admin/moderators`, `POST /api/v3/admin/moderator/promote/:user_id`, and `POST /api/v3/admin/user/demote/:user_id` previously required THO. Demoting requires an access level at or above the target's (403 otherwise).
+- `GET /api/v3/admin/twitarrteam` and `GET /api/v3/admin/tho` are now available to TwitarrTeam and above (read-only). `POST /api/v3/admin/twitarrteam/promote/:user_id` and `POST /api/v3/admin/tho/promote/:user_id` are also now TwitarrTeam and above, but a caller can only promote to a level at or below their own, so promoting to THO requires THO.
+- Adding a role now returns 400 if the target user isn't verified (or higher). Removing a role now returns 404 if the target user doesn't exist.
+- Attempts to change the name or access level of a special account (`@admin`, `@THO`, `@TwitarrTeam`, `@moderator`, `@CommunitySupport`, or a Client account) now return 403 instead of 400. Affects `POST /api/v3/user/username`, `POST /api/v3/user/:user_id/username`, `POST /api/v3/mod/user/:user_id/setaccesslevel/:access_level`, and the promote/demote endpoints.
+
+## Dec 2, 2026
+
+- Emoji reactions on forum and chat posts: new `POST /api/v3/forum/post/ID/react`, `POST /api/v3/fez/post/ID/react` and `POST /api/v3/fez/post/ID/unreact` take a `PostReactionData` body naming one emoji, kept exactly as sent, or a custom emoji token. Each user may add up to 10 different reactions to a post.
+- `POST /api/v3/forum/post/ID/unreact` takes an optional `PostReactionData` body. Without one it still removes the user's legacy like, and the forum `laugh`, `like` and `love` routes and `PostData` like fields still work.
+- `PostData`, `PostDetailData`, `FezPostData` and `SocketFezPostData` gain `reactions` (`[ReactionData]`) and `reactionRevision`. Chat sockets send `SocketFezReactionData` when a post's reactions change; ignore any with a lower `reactionRevision` than the one shown.
+- New `GET /api/v3/client/emoji` returns the custom emoji catalog as `[CustomEmojiData]`.
