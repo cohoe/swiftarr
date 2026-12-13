@@ -14,7 +14,7 @@ struct SiteDayPlannerQuery: Content {
 	var cruiseday: Int?
 }
 
-/// Search, favorites, and history search for the karaoke page. `favorite` counts as set whenever it has a value.
+/// Search, favorites, and history search for the karaoke page.
 struct SiteKaraokePageQuery: Content {
 	var search: String?
 	var favorite: Bool?
@@ -81,4 +81,18 @@ struct SiteCommunitySupportStatusQuery: Content {
 struct SiteEventFeedbackFilterQuery: Content {
 	var location: String?
 	var userid: String?
+}
+
+/// Selects a privileged mailbox to act as on the site's Seamail and chat pages.
+struct SiteForUserQuery: Content {
+	var foruser: String?
+}
+
+extension Request {
+	/// The `foruser` URL query parameter naming a privileged mailbox, if any. Throws a 400 if the query can't be decoded.
+	var forUser: String? {
+		get throws {
+			return try decodeQuery(SiteForUserQuery.self).foruser
+		}
+	}
 }
