@@ -28,6 +28,8 @@ fileprivate struct EventPageContext: Encodable {
 	var cruiseEndDate: Date
 	var webcalURL: String
 	var query: EventsQueryStruct
+	/// The `displayName` of each visible location, for the venue filter. Empty when the list couldn't be loaded.
+	var venues: [String] = []
 
 	fileprivate init(_ req: Request, events: [EventData], dayOfCruise: Int, filterString: String, query: EventsQueryStruct) {
 		self.events = events
@@ -51,8 +53,10 @@ fileprivate struct EventPageContext: Encodable {
 		}
 
 		if let _ = trunk.alertCounts.nextFollowedEventTime {
+			// EventData times are display times, so compare with the display-time reference.
+			let now = Settings.shared.sailing.scheduleReferenceDisplayTime(Settings.shared.upcomingEventNotificationSetting, now: Date())
 			upcomingEvent = events.first {
-				return $0.isFavorite && (Settings.shared.upcomingEventPastSeconds...Settings.shared.upcomingEventNotificationSeconds).contains($0.startTime.timeIntervalSince(Settings.shared.getDateInCruiseWeek()))
+				return $0.isFavorite && (Settings.shared.upcomingEventPastSeconds...Settings.shared.upcomingEventNotificationSeconds).contains($0.startTime.timeIntervalSince(now))
 			}
 		}
 		self.filterString = filterString
@@ -90,7 +94,7 @@ struct SiteEventsController: SiteControllerUtils {
 		// The route calendar subscriptions use to poll for their .ics file. Has special middleware needs.
 		let calendaringRoute = app.grouped([
 			DisabledSiteSectionMiddleware(feature: .schedule),
-			CalendarSessionFixerMiddleware(),  // Adds a path component to the session cookie after sessions.middleware sets it
+			CalendarSessionFixerMiddleware(pathPrefix: "/events/subscribe"),  // Adds a path component to the session cookie after sessions.middleware sets it
 			app.sessions.middleware,  // Gets session data from Redis; sets cookie on responses
 			UserCacheData.SessionAuth(),  // Auths a UserCacheData based on the session data from Redis
 			Token.authenticator(),
@@ -165,23 +169,17 @@ struct SiteEventsController: SiteControllerUtils {
 		}
 		// Default filter is today's events; only use if no other filter got applied.
 		if components.queryItems?.isEmpty == true {
-			let cal = Settings.shared.calendarForDate(Date())
-			// For the purpose of events, 'days' start and end at 3 AM. To enable "Late Day Flip" where
-			// the schedule continues showing "Wednesday" until "3AM Thursday" we can adjust the current time
-			// backwards 3 hours. Some day this should be a per-user setting.
-			var currentEffectiveDate = Date()
-			if Settings.shared.enableLateDayFlip {
-				currentEffectiveDate = cal.date(byAdding: .hour, value: -3, to: Date()) ?? Date()
-			}
-			let thisWeekday = cal.component(.weekday, from: currentEffectiveDate)
-			dayOfCruise = (7 + thisWeekday - Settings.shared.cruiseStartDayOfWeek) % 7 + 1
+			// Today is the cruise day whose window (see `SailingCalendar.dayWindow`) contains now, so the default list always
+			// includes what's on right now, even after midnight. 1-based for the Events API.
+			dayOfCruise = Settings.shared.sailing.currentCruiseDayIndex(now: Date()) + 1
 			components.queryItems?.append(URLQueryItem(name: "cruiseday", value: String(dayOfCruise)))
 			filterString = "Today's " + filterString
 		}
 
 		let response = try await apiQuery(req, endpoint: "/events", query: components.queryItems, passThroughQuery: false)
 		let events: [EventData] = try response.content.decode([EventData].self)
-		let eventContext = EventPageContext(req, events: events, dayOfCruise: dayOfCruise, filterString: filterString, query: queryStruct)
+		var eventContext = EventPageContext(req, events: events, dayOfCruise: dayOfCruise, filterString: filterString, query: queryStruct)
+		eventContext.venues = await locationSuggestions(req)
 		return try await req.view.render("Events/events", eventContext)
 	}
 
@@ -193,18 +191,18 @@ struct SiteEventsController: SiteControllerUtils {
 		var events: [EventData] = []
 		var dayOfCruise: Int = -1
 		let filterString = "Event"
-		let cal = Settings.shared.calendarForDate(Date())
 		let queryStruct = try req.query.decode(EventsQueryStruct.self)
 
-		var thisWeekday = cal.component(.weekday, from: Date())
+		// The cruise day the event belongs to (the same day the Events API's day filters put it in), or today. 1-based.
+		let sailing = Settings.shared.sailing
+		var dayIndex = sailing.currentCruiseDayIndex(now: Date())
 		if let eventID = req.parameters.get(eventIDParam.paramString)?.percentEncodeFilePathEntry() {
 			let response = try await apiQuery(req, endpoint: "/events/\(eventID)")
 			let event = try response.content.decode(EventData.self)
 			events.append(event)
-			thisWeekday = cal.component(.weekday, from: event.startTime)
+			dayIndex = sailing.cruiseDayIndex(ofDisplayTime: event.startTime)
 		}
-
-		dayOfCruise = (7 + thisWeekday - Settings.shared.cruiseStartDayOfWeek) % 7 + 1
+		dayOfCruise = dayIndex + 1
 		let eventContext = EventPageContext(req, events: events, dayOfCruise: dayOfCruise, filterString: filterString, query: queryStruct)
 		return try await req.view.render("Events/singleEvent", eventContext)
 	}
@@ -450,12 +448,16 @@ fileprivate struct PhotographerReportQueryStruct: Content {
 // A specialized middleware just for the ics route that Calendaring apps use. This middleware is inserted before the
 // SessionMiddleware that sets the session cookie, and its job is to modify the cookie's domain path.
 struct CalendarSessionFixerMiddleware: AsyncMiddleware {
+	/// The URL path preceding the username in the calendar feed route. The session cookie is scoped to `<pathPrefix>/<username>`,
+	/// so this must be a prefix of the route the calendar app polls or the client will never send the cookie back.
+	let pathPrefix: String
+
 	func respond(to request: Request, chainingTo next: AsyncResponder) async throws -> Response {
 		let response = try await next.respond(to: request)
 		if var sessionCookie = response.cookies["swiftarr_session"], let user = request.auth.get(UserCacheData.self),
 			let username = user.username.addingPercentEncoding(withAllowedCharacters: CharacterSet.urlPathAllowed)
 		{
-			sessionCookie.path = "/events/subscribe/\(username)"
+			sessionCookie.path = "\(pathPrefix)/\(username)"
 			response.cookies["swiftarr_session"] = sessionCookie
 		}
 		return response

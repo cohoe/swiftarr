@@ -90,6 +90,23 @@
 						</ul>
 					</div>
 				</div>
+				#if(count(venues) > 0):
+					<div class="col col-auto">
+						<div class="dropdown">
+							<button class="btn btn-outline-primary dropdown-toggle btn-sm" type="button" id="venueMenu" data-bs-toggle="dropdown" aria-expanded="false">
+								#if(query.location != nil && query.location != ""):#(query.location)#else:All Venues#endif
+							</button>
+							<ul class="dropdown-menu dropdown-menu-end" aria-labelledby="venueMenu" id="venueMenuItems">
+								<li><button class="dropdown-item#if(query.location == nil || query.location == ""): active#endif" type="button" data-action="filterEventVenue" data-selection="">All Venues</button></li>
+								<li><hr class="dropdown-divider"></li>
+								<li><h6 class="dropdown-header">Only show:</h6></li>
+								#for(venue in venues):
+									<li><button class="dropdown-item#if(venue == query.location): active#endif" type="button" data-action="filterEventVenue" data-selection="#(venue)">#(venue)</button></li>
+								#endfor
+							</ul>
+						</div>
+					</div>
+				#endif
 				<div class="col btn-group btn-group-sm col-auto" role="group" aria-label="Event Filters">
 					<button class="btn btn-outline-primary #if(!trunk.userIsLoggedIn):d-none#endif" type="button" data-bs-toggle="button" data-action="eventFiltersChanged" id="eventFollowingFilter">Following</button>
 				</div>
@@ -148,7 +165,7 @@
 			</div>
 		</div>
 		#endif
-		<ul class="container-md mx-0 px-0 list-group" data-listtype="event" data-cruisestart="#(cruiseStartDate)" data-cruiseend="#(cruiseEndDate)">
+		<ul class="container-md mx-0 px-0 list-group" data-listtype="event" data-cruisestart="#(cruiseStartDate)" data-cruiseend="#(cruiseEndDate)" data-nowoffset="#scheduleNowOffset()">
 		#if(count(events) == 0):
 			<li class="list-group-item bg-transparent">
 				<span class="text-center"><h6>No events match the filters</h6>

@@ -450,7 +450,7 @@ struct AdminController: APIRouteCollection {
 	/// TwitarrTeam and above. Moderator actions and Community Support actions have their own logs.
 	///
 	/// **URL Query Parameters:**
-	/// * `?since=DATE` - only entries at or after this time, in seconds since 1970.
+	/// * `?since=DATE` - only entries at or after this time, as an ISO 8601 date.
 	/// * `?until=DATE` - only entries before this time.
 	/// * `?type=STRING` - only entries of this `AuditEventType`. May be repeated.
 	/// * `?start=INT`, `?limit=INT` - pagination, limit 1-200, default 50.
@@ -498,6 +498,8 @@ struct AdminController: APIRouteCollection {
 	func reloadTimeZoneChangeData(_ req: Request) async throws -> HTTPStatus {
 		let migrator = ImportTimeZoneChanges()
 		try await migrator.loadTZFile(on: req.db, isMigrationTime: false)
+		// Each user's cached next event and next LFG times were computed from the old table.
+		try await req.queue.dispatch(OnDemandUpdateRedisJob.self, .init())
 		return .ok
 	}
 	
@@ -1512,6 +1514,7 @@ struct AdminController: APIRouteCollection {
 					fez.id = fezData.id
 					// The exported times are already port time; set them directly rather than converting again.
 					fez.startTime = fezData.startTime
+					fez.startSecondPass = fezData.startSecondPass ?? false
 					fez.endTime = fezData.endTime
 					fez.participantArray = [userID]
 					try await req.db.transaction { db in

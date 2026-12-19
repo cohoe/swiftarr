@@ -39,9 +39,9 @@ public struct ForumCategoryForumsQuery: Content, PaginatedQuery {
 	var start: Int?
 	/// The max number of entries to return. Defaults to 50. Clamped to a max value set in Settings.
 	var limit: Int?
-	/// Only return threads before this time, given as seconds since 1970 (fractions allowed).
+	/// Only return threads before this time, as an ISO 8601 date.
 	var beforedate: Date?
-	/// Only return threads after this time, given as seconds since 1970 (fractions allowed).
+	/// Only return threads after this time, as an ISO 8601 date.
 	var afterdate: Date?
 }
 
@@ -397,15 +397,15 @@ public struct EventsQuery: Content {
 	var cruiseday: Int?
 	/// A day of the week name such as `sun` or `1sa`; only the first three characters are significant.
 	var day: String?
-	/// A date, as seconds since 1970. Returns events on that day in the ship's time zone.
+	/// An ISO 8601 date. Returns events on that day in the ship's time zone.
 	var date: Date?
-	/// A time, as seconds since 1970. Returns events in progress at that time.
+	/// An ISO 8601 date and time. Returns events in progress at that time.
 	var time: Date?
 	/// Pass `shadow` to only return shadow events; any other value excludes them.
 	var type: String?
 	/// Only return events whose title or info contains this string.
 	var search: String?
-	/// Only return events at locations containing this string.
+	/// Only return events at locations containing this string. Pass a `LocationData.displayName` to get the events at that place.
 	var location: String?
 	/// Only return events with this age rating, or `unrated` for events with none.
 	var ageRating: String?
@@ -542,9 +542,9 @@ public struct DailyThemeScheduleApplyQuery: Content {
 ///
 /// An unknown `type` value is rejected.
 public struct AuditLogQuery: Content, PaginatedQuery {
-	/// Only entries at or after this time, in seconds since 1970.
+	/// Only entries at or after this time, as an ISO 8601 date.
 	var since: Date?
-	/// Only entries before this time, in seconds since 1970.
+	/// Only entries before this time, as an ISO 8601 date.
 	var until: Date?
 	/// Only entries of these `AuditEventType`s. Repeat the key for several.
 	var type: [AuditEventType]?
@@ -600,4 +600,16 @@ public struct EventListFeedbackQuery: Content {
 public struct QRCodeQuery: Content {
 	/// The string to encode. Required; the request is rejected without it.
 	var string: String?
+}
+
+/// Which groups of changes to leave out when applying a venue list update from Sched.
+///
+/// Required by (as URL query): `POST /api/v3/admin/locations/sched/apply`
+public struct LocationSchedApplyQuery: Content {
+	/// Don't create locations for new Sched venues.
+	var skipNew: Bool?
+	/// Don't update locations whose name or address changed in Sched.
+	var skipDiff: Bool?
+	/// Don't delete locations Sched no longer lists.
+	var skipDelete: Bool?
 }

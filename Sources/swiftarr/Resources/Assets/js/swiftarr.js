@@ -1,3 +1,48 @@
+// Milliseconds to add to the browser's clock to get the server's. People whose phone shows the wrong hour often change the time
+// instead of the time zone, which leaves the browser's clock an hour off. The server stamps its time on each page (data-servernow);
+// the difference from the browser's clock when the page arrived is the skew. Small differences are ignored: the stamp is in
+// whole seconds and the page takes time to arrive. A page shown from the browser's cache carries an old stamp, so it can't be measured
+// from; it uses the skew the last freshly loaded page in this tab measured instead.
+const serverClockSkewMillis = (function () {
+	const storageKey = 'serverClockSkewMillis';
+	const tolerance = 2 * 60 * 1000;
+	let serverNow = Number(document.body?.getAttribute('data-servernow'));
+	if (!serverNow) {
+		return 0;
+	}
+	let browserNow = Date.now();
+	let navigation = window.performance?.getEntriesByType?.('navigation')[0];
+	if (navigation) {
+		if (navigation.type == 'back_forward' || navigation.transferSize === 0) {
+			// The old stamp still says the real time is no earlier than it. A remembered skew that puts 'now' before the stamp
+			// is from before the clock was changed again, so drop it.
+			let remembered = 0;
+			try {
+				remembered = Number(sessionStorage.getItem(storageKey)) || 0;
+			}
+			catch (error) {
+			}
+			return browserNow + remembered < serverNow * 1000 - tolerance ? 0 : remembered;
+		}
+		if (navigation.responseStart > 0) {
+			browserNow = performance.timeOrigin + navigation.responseStart;
+		}
+	}
+	let skew = serverNow * 1000 - browserNow;
+	skew = Math.abs(skew) < tolerance ? 0 : skew;
+	try {
+		sessionStorage.setItem(storageKey, String(skew));
+	}
+	catch (error) {
+	}
+	return skew;
+})();
+
+// The real current time in milliseconds since 1970, by the server's clock. Use this, not Date.now(), for anything about ship 'now'.
+function serverNowMillis() {
+	return Date.now() + serverClockSkewMillis;
+}
+
 const bootstrapReady = import("/js/bootstrap.bundle.js");
 
 // Make buttons with data-action properties post their actions when tapped.
@@ -24,12 +69,14 @@ for (let btn of document.querySelectorAll('[data-action]')) {
 		case "alertWordDelete":
 		case "muteWordDelete":
 		case "redirect":
+		case "locationHidden":
 		case "showSuccess":
 			btn.addEventListener("click", spinnerButtonAction);
 			break;
 		case "delete": btn.addEventListener("click", deleteAction); break;
 		case "eventFiltersChanged": btn.addEventListener("click", filterEvents); break;
 		case "filterEventType": btn.addEventListener("click", eventFilterDropdownTappedAction); break;
+		case "filterEventVenue": btn.addEventListener("click", eventVenueTappedAction); break;
 		case "eventScrollToNow": btn.addEventListener("click", soonButtonTappedAction); break;
 		case "filterFezDay":
 		case "filterFezType":
@@ -481,6 +528,12 @@ async function spinnerButtonAction() {
 				case "unmute": acknowledgeRemovalAction(tappedButton, "unmuted"); break;
 				case "alertWordDelete": acknowledgeRemovalAction(tappedButton, "removed"); break;
 				case "muteWordDelete": acknowledgeRemovalAction(tappedButton, "removed"); break;
+				case "locationHidden":
+					tappedButton.closest('[data-postid]')?.querySelector('.location-hidden-badge')
+							?.classList.toggle('d-none', !tappedButton.checked);
+					// The button names what clicking it will do next.
+					tappedButton.labels[0].textContent = tappedButton.checked ? "Unhide" : "Hide";
+					break;
 				case "showSuccess":
 					document.getElementById(tappedButton.dataset.successdiv)?.classList.remove("d-none");
 					if (tappedButton.dataset.statustarget) {
@@ -1106,23 +1159,21 @@ if (new URL(document.location).pathname == "/events") {
 // Every 15 secs, update the 'Soon' and 'Now' banners on the event cells.
 if (document.querySelector('[data-cruiseday]') != null) {
 	function updateEventBanners() {
-		let [minutesSince3AM, cruiseDay] = calcCruiseDayTime(new Date());
+		let now = scheduleNowSeconds();
 		for (let listItem of document.querySelectorAll('[data-eventid]')) {
-			if (listItem.getAttribute('data-cruiseday') == cruiseDay) {
-				let eventStartMinutes = calcCruiseDayTime(new Date(listItem.getAttribute('data-starttime') * 1000))[0];
-				let eventEndMinutes = calcCruiseDayTime(new Date(listItem.getAttribute('data-endtime') * 1000))[0];
-				if (minutesSince3AM >= eventStartMinutes && minutesSince3AM < eventEndMinutes) {
-					listItem.classList.remove("event-soon-badge");
-					listItem.classList.add("event-now-badge");
-				}
-				else if (minutesSince3AM >= eventStartMinutes - 30 && minutesSince3AM < eventStartMinutes) {
-					listItem.classList.remove("event-now-badge");
-					listItem.classList.add("event-soon-badge");
-				}
-				else {
-					listItem.classList.remove("event-soon-badge");
-					listItem.classList.remove("event-now-badge");
-				}
+			let eventStart = Number(listItem.getAttribute('data-starttime'));
+			let eventEnd = Number(listItem.getAttribute('data-endtime'));
+			if (now >= eventStart && now < eventEnd) {
+				listItem.classList.remove("event-soon-badge");
+				listItem.classList.add("event-now-badge");
+			}
+			else if (now >= eventStart - 30 * 60 && now < eventStart) {
+				listItem.classList.remove("event-now-badge");
+				listItem.classList.add("event-soon-badge");
+			}
+			else {
+				listItem.classList.remove("event-soon-badge");
+				listItem.classList.remove("event-now-badge");
 			}
 		}
 	}
@@ -1133,23 +1184,13 @@ if (document.querySelector('[data-cruiseday]') != null) {
 	let timerFn = setInterval(updateEventBanners, 15000);
 }
 
-// Embarkation day is CruiseDay 0. For testing, returns dayOfWeek() + 1 when we're not on the cruise.
-function calcCruiseDayTime(dateValue) {
-	let listElement = document.querySelector('[data-cruisestart]');
-	let cruiseStartDate = new Date(listElement.getAttribute('data-cruisestart') * 1000);
-	let cruiseEndDate = new Date(listElement.getAttribute('data-cruiseend') * 1000);
-	let cruiseStartDay = cruiseStartDate.getDay();
-	if (cruiseStartDate.getHours() > 12) {		// Hackish. StartDate is midnight EST, which makes getDay return the day before in [PCM]ST.
-		cruiseStartDay = (cruiseStartDay + 1) % 7;
-	}
-	// Subtract 3 hours so the 'day' divider for events is 3AM. NOT doing timezone math here.
-	let adjustedDate = new Date(dateValue.getTime() - 3 * 60 * 60 * 1000);
-	let cruiseDay = (7 - cruiseStartDay + adjustedDate.getDay()) % 7;
-	if (adjustedDate >= cruiseStartDate && adjustedDate < cruiseEndDate) {
-		cruiseDay = parseInt((adjustedDate - cruiseStartDate) / (1000 * 60 * 60 * 24))
-	}
-	let minutesSince3AM = adjustedDate.getHours() * 60 + adjustedDate.getMinutes();
-	return [minutesSince3AM, cruiseDay];
+// The current time, in seconds since 1970, for comparing with event start and end times. These are all real instants, so no
+// time zone math is needed and the browser's time zone doesn't matter. Outside the sailing, the server's data-nowoffset moves
+// 'now' onto the matching moment of the sailing week, so the schedule can be tested year-round.
+function scheduleNowSeconds() {
+	let offsetElement = document.querySelector('[data-nowoffset]');
+	let offsetSeconds = offsetElement ? (Number(offsetElement.getAttribute('data-nowoffset')) || 0) : 0;
+	return serverNowMillis() / 1000 + offsetSeconds;
 }
 
 function soonButtonTappedAction() {
@@ -1159,19 +1200,14 @@ function soonButtonTappedAction() {
 }
 
 function scrollToCurrentEvent() {
-	// each 'day' for events starts/ends at 3AM, to make events starting at 11:30 PM work better.
-	let [minutesSince3AM, cruiseDay] = calcCruiseDayTime(new Date());
+	let now = scheduleNowSeconds();
 	for (let listItem of document.querySelectorAll('[data-eventid]')) {
-		if (listItem.getAttribute('data-cruiseday') == cruiseDay) {
-			let eventStartMinutes = calcCruiseDayTime(new Date(listItem.getAttribute('data-starttime') * 1000))[0];
-			let eventEndMinutes = calcCruiseDayTime(new Date(listItem.getAttribute('data-endtime') * 1000))[0];
-			// Skip long (2h+) informational entries like daily themes. Duration comes from the raw timestamps because
-			// minutes-since-3AM wraps, making day-long events look like 0 minutes.
-			let durationMinutes = (listItem.getAttribute('data-endtime') - listItem.getAttribute('data-starttime')) / 60;
-			if (minutesSince3AM <= eventEndMinutes && durationMinutes <= 120) {
-				listItem.scrollIntoView({ block: "center" });
-				return true;
-			}
+		let eventStart = Number(listItem.getAttribute('data-starttime'));
+		let eventEnd = Number(listItem.getAttribute('data-endtime'));
+		// Skip long (2h+) informational entries like daily themes.
+		if (now <= eventEnd && (eventEnd - eventStart) / 60 <= 120) {
+			listItem.scrollIntoView({ block: "center" });
+			return true;
 		}
 	}
 	return false;
@@ -1180,6 +1216,19 @@ function scrollToCurrentEvent() {
 function eventFilterDropdownTappedAction(event) {
 	updateDropdownButton(event.target);
 	filterEvents();
+}
+
+// The venue filter is applied by the server, so reload /events with the chosen venue, keeping the other query parameters.
+function eventVenueTappedAction(event) {
+	let url = new URL(document.location);
+	let venue = event.currentTarget.dataset.selection;
+	if (venue) {
+		url.searchParams.set("location", venue);
+	}
+	else {
+		url.searchParams.delete("location");
+	}
+	window.location.href = url.toString();
 }
 
 function filterEvents() {
@@ -1443,8 +1492,7 @@ document.getElementById('imageCarouselModal')?.addEventListener('show.bs.modal',
 window.addEventListener('DOMContentLoaded', function () {
 	if (document.getElementById('browserTimeDisplay')) {
 		browserTime = new Date();
-		// Format to match server-side Swift DateFormatter localized output
-		// Server uses template "MMMM dd hh:mm a zzzz" which localizes to "MMMM dd 'at' hh:mm a zzzz" (long timezone)
+		// Format to match the server's "MMMM dd 'at' hh:mm a" followed by the UTC offset ("GMT-4")
 		// https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Intl/DateTimeFormat/formatToParts
 		var formatter = new Intl.DateTimeFormat('en-us', {
 			month: 'long',
@@ -1452,10 +1500,10 @@ window.addEventListener('DOMContentLoaded', function () {
 			hour: '2-digit', // Match server's hh (2-digit hour)
 			minute: '2-digit',
 			hour12: true,
-			timeZoneName: 'long' // Match server's localized long timezone name
+			timeZoneName: 'shortOffset' // Match the server's offset label
 		});
 		// Build format string to match server's localized output
-		// Example: "December 20 at 11:47 AM Eastern Standard Time"
+		// Example: "December 20 at 11:47 AM GMT-5"
 		var parts = formatter.formatToParts(browserTime);
 		var month = '', day = '', hour = '', minute = '', dayPeriod = '', timeZoneName = '';
 		for (var i = 0; i < parts.length; i++) {
@@ -1474,7 +1522,6 @@ window.addEventListener('DOMContentLoaded', function () {
 				timeZoneName = part.value;
 			}
 		}
-		// Format: "MMMM dd at hh:mm a zzzz" (with "at" and long timezone name)
 		var formattedTime = month + ' ' + day + ' at ' + hour + ':' + minute + ' ' + dayPeriod + ' ' + timeZoneName;
 		document.getElementById('browserTimeDisplay').innerHTML = formattedTime;
 	}
@@ -1509,7 +1556,7 @@ if (dayStart != null && dayEnd != null) {
 
 function updateTimeHorizRule(isPageLoad) {
 	let timeRow = document.querySelector(".currentTimeLine");
-	let currentDate = new Date();
+	let currentDate = new Date(serverNowMillis());
 	if (currentDate > dayStart && currentDate < dayEnd) {
 		timeRow.classList.remove("d-none");
 		var rowIndex = Math.floor((currentDate - dayStart) / (1000 * 30 * 60));

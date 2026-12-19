@@ -32,6 +32,8 @@ struct FezCreateUpdatePageContext: Encodable {
 	var formAction: String
 	var submitButtonTitle: String = "Create"
 	var leafPath: String
+	/// Suggested values for the location field.
+	var locations: [String] = []
 
 	init(_ req: Request, fezToUpdate: FezData? = nil, isPrivateEvent: Bool = false) throws {
 		self.isPrivateEvent = isPrivateEvent
@@ -58,6 +60,7 @@ struct FezCreateUpdatePageContext: Encodable {
 			groupLabel = fez.fezType.lfgLabel
 			startTime = fez.startTime
 			if let start = fez.startTime, let end = fez.endTime {
+				// Elapsed minutes: the API keeps an LFG's length when the clocks change during it, and the form posts start + duration.
 				minutes = Int(end.timeIntervalSince(start) / 60 + 0.01)  // should be 30, 60, 90, etc.
 			}
 			minPeople = fez.minParticipants
@@ -286,7 +289,8 @@ struct SiteFriendlyFezController: SiteControllerUtils {
 	//
 	// Shows the Create New Friendly Fez page
 	func fezCreatePageHandler(_ req: Request) async throws -> View {
-		let ctx = try FezCreateUpdatePageContext(req)
+		var ctx = try FezCreateUpdatePageContext(req)
+		ctx.locations = await locationSuggestions(req)
 		return try await req.view.render(ctx.leafPath, ctx)
 	}
 
@@ -300,7 +304,8 @@ struct SiteFriendlyFezController: SiteControllerUtils {
 		}
 		let response = try await apiQuery(req, endpoint: "/fez/\(fezID)")
 		let fez = try response.content.decode(FezData.self)
-		let ctx = try FezCreateUpdatePageContext(req, fezToUpdate: fez)
+		var ctx = try FezCreateUpdatePageContext(req, fezToUpdate: fez)
+		ctx.locations = await locationSuggestions(req)
 		return try await req.view.render(ctx.leafPath, ctx)
 	}
 
@@ -326,7 +331,7 @@ struct SiteFriendlyFezController: SiteControllerUtils {
 			throw Abort(.badRequest, reason: "Couldn't parse start time")
 		}
 		let endTime = startTime.addingTimeInterval(TimeInterval(postStruct.duration) * 60.0)
-		let fezContentData = FezContentData(
+		var fezContentData = FezContentData(
 			fezType: fezType,
 			title: postStruct.subject,
 			info: postStruct.postText,
@@ -337,6 +342,8 @@ struct SiteFriendlyFezController: SiteControllerUtils {
 			maxCapacity: postStruct.maximum,
 			initialUsers: []
 		)
+		// The form's datetime-local value is ship wall clock time; send it that way so the API keeps it as entered.
+		fezContentData.sendTimesAsWallClocks()
 		let isCreating = req.parameters.get(fezIDParam.paramString) == nil
 		var path = "/fez/create"
 		if let updatingFezID = req.parameters.get(fezIDParam.paramString)?.percentEncodeFilePathEntry() {

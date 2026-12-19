@@ -437,8 +437,33 @@ additive; the existing count fields are unchanged and are now derived from these
 
 ## Dec 13, 2026
 
-- URL query parameters are now decoded through typed `Content` structs (`Sources/swiftarr/Controllers/Structs/QueryStructs.swift`). A malformed value (a non-numeric `start`, `limit`, or `cruiseday`, a date that isn't seconds since 1970, an unknown enum or `UUID`, an unparseable boolean) now returns 400 instead of being ignored.
+- URL query parameters are now decoded through typed `Content` structs (`Sources/swiftarr/Controllers/Structs/QueryStructs.swift`). A malformed value (a non-numeric `start`, `limit`, or `cruiseday`, a date that isn't ISO 8601, an unknown enum or `UUID`, an unparseable boolean) now returns 400 instead of being ignored.
 - Fez `type`/`excludetype`, Quartermaster `category`, and admin clients `platform` now require exact raw values; aliases such as `private` and case-insensitive matching are gone. `platform` also rejects an empty value: use `all` or omit it.
 - Boolean query parameters use standard values (`true`/`1`/`on`, `false`/`0`, any case); other values return 400. Previously several only recognized the text `true`.
 - The fez list routes have their own query parameters: `foruser` is accepted only on `fez/joined`, `fez/owner`, and `fez/former`. `GET /api/v3/personalevents` accepts `start` and `limit` but no longer reads the fez type filters.
 - `sort=event` is rejected on the forum list routes other than `forum/categories/:id`.
+- Date query parameters (forum `beforedate`/`afterdate`, events `date`/`time`, admin audit log `since`/`until`) take ISO 8601, the same as JSON bodies. Seconds since 1970 is still accepted.
+- New `GET /api/v3/locations` returns the visible venues as `[LocationData]`, with or without auth. Clients can cache it to suggest locations for LFGs and filter the schedule; use `displayName` as the suggested value. `Event.location` and LFG `location` remain freeform strings.
+- New TwitarrTeam and above endpoints under `/api/v3/admin/locations`: list (includes hidden), `create`, `:location_id/update`, `:location_id/delete` (or `DELETE`), and `sched/verify` and `sched/apply` to load Sched's venue list (400 if the server has no Sched API key). New DTOs `LocationData`, `LocationUploadData`, `LocationUpdateDifferenceData`.
+
+## Dec 16, 2026
+
+- `POST /api/v3/fez/create`: `FezContentData` gains an optional UUID `idempotencyKey`. Retrying with the same key returns "200 OK" with the original `FezData` instead of creating a duplicate; reusing a key for a different fez, or retrying after the fez was deleted, returns "409 Conflict".
+
+## Dec 17, 2026
+
+- `FezContentData` and `PersonalEventContentData` `startTime`/`endTime` also accept an ISO 8601 local date-time with no offset (`2027-02-24T14:00`), meaning ship wall clock time on that day. Both must use the same form. Instants work as before.
+- `FezContentData` and `PersonalEventContentData` with an `endTime` before `startTime`, or an invalid wall clock date like `2027-02-30T10:00`, now return 400.
+- `FezContentData` and `PersonalEventContentData` gain optional `timeZoneID`, the zone `startTime` was read in (send back `FezData.timeZoneID` when editing). In the hour repeated when the ship's clocks go back, `timeZoneID` picks which pass; without it a time there means the first pass, unless that has already begun. Unknown zone IDs return 400.
+- LFGs and personal events now last the length between the posted start and end even if the ship's clocks change during them, so show the returned `endTime` in `timeZoneID`, like `startTime`.
+- Event `day`, `cruiseday` and `date` filters, and the LFG and personal event `cruiseday` filters, now use the server's day boundary in ship time (default 3 AM). Personal event `cruiseday` previously ran from midnight to 3 AM the next day.
+- `UserNotificationData.nextFollowedEventTime`, `nextJoinedLFGTime` and `EventFeedbackReport.eventTime` are now real instants, like other schedule times.
+- `AnnouncementCreateData.displayUntil` is now read as a real instant, or accepts a ship wall clock like `FezContentData.startTime`.
+- `ClientSettingsData.portTimeZoneAbbrev` and `portTimeZoneOffset` are now for embarkation day.
+- `ClientSettingsData` gains `dayBoundaryHour`, the hour (0-23, ship time) at which the `day`, `cruiseday` and `date` filters start and end a cruise day.
+
+## Dec 18, 2026
+
+- `EventData.endTime` is `startTime` plus the listed length; show it in `timeZoneID`, like `startTime`.
+- `GET /api/v3/events?date=` returns the cruise day the given time belongs to, so a time before the day boundary hour is on the day before.
+- `FezContentData` and `PersonalEventContentData` `timeZoneID` accepts any IANA region name (`Asia/Kolkata`, `Etc/UTC`), not only the ones Foundation lists.

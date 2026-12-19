@@ -92,21 +92,16 @@ struct FezController: APIRouteCollection {
 			.filter(\.$cancelled == false)
 
 		if urlQuery.hidePast ?? true {
-			let searchStartTime = Settings.shared.timeZoneChanges.displayTimeToPortTime().addingTimeInterval(-3600)
-			fezQuery.filter(\.$startTime > searchStartTime)
+			// Real times, so it's right in both passes of an hour the clocks repeat.
+			fezQuery.filter(\.$startDisplayTime > Date().addingTimeInterval(-3600))
 		}
 
 		if let typeFilter = urlQuery.getTypes() {
 			fezQuery.filter(\.$fezType ~~ typeFilter)
 		}
 		if let dayFilter = urlQuery.cruiseday {
-			let portCalendar = Settings.shared.getPortCalendar()
-			let threeAMCutoff =
-				portCalendar.date(byAdding: .hour, value: 3, to: Settings.shared.cruiseStartDate())
-				?? Settings.shared.cruiseStartDate()
-			let dayStart = portCalendar.date(byAdding: .day, value: dayFilter, to: threeAMCutoff) ?? threeAMCutoff
-			let dayEnd = portCalendar.date(byAdding: .day, value: 1, to: dayStart) ?? Date()
-			fezQuery.filter(\.$startTime >= dayStart).filter(\.$startTime < dayEnd)
+			// `cruiseday` is 0-based for LFGs; Event filters use 1-based days.
+			fezQuery.filterStarting(in: Settings.shared.sailing.displayDayWindow(dayIndex: dayFilter))
 		}
 		if var searchStr = urlQuery.search {
 			searchStr = searchStr.escapedForSQLWildcards()
@@ -118,7 +113,7 @@ struct FezController: APIRouteCollection {
 		// Fezzes are only 'open' if their waitlist is < 1/2 the size of their capacity. A fez with a max of 10 people
 		// could have a waitlist of 5, then it stops showing up in 'open' searches. Eligibility is applied before the
 		// count and page range so the total and page contents only reflect fezzes the user could join.
-		let openFezzes = try await fezQuery.sort(\.$startTime, .ascending).sort(\.$title, .ascending).all()
+		let openFezzes = try await fezQuery.sortByRealStart().sort(\.$title, .ascending).all()
 			.filter { fez in
 				(fez.maxCapacity == 0 || fez.participantArray.count < Int(Double(fez.maxCapacity) * 1.5))
 					&& !fez.participantArray.contains(cacheUser.userID)
@@ -245,18 +240,13 @@ struct FezController: APIRouteCollection {
 		}
 
 		if let dayFilter = urlQuery.cruiseday {
-			let portCalendar = Settings.shared.getPortCalendar()
-			let threeAMCutoff =
-				portCalendar.date(byAdding: .hour, value: 3, to: Settings.shared.cruiseStartDate())
-				?? Settings.shared.cruiseStartDate()
-			let dayStart = portCalendar.date(byAdding: .day, value: dayFilter, to: threeAMCutoff) ?? threeAMCutoff
-			let dayEnd = portCalendar.date(byAdding: .day, value: 1, to: dayStart) ?? Date()
-			query.filter(\.$startTime >= dayStart).filter(\.$startTime < dayEnd)
+			// `cruiseday` is 0-based for LFGs; Event filters use 1-based days.
+			query.filterStarting(in: Settings.shared.sailing.displayDayWindow(dayIndex: dayFilter))
 		}
 
 		if urlQuery.hidePast ?? false {
-			let searchStartTime = Settings.shared.timeZoneChanges.displayTimeToPortTime().addingTimeInterval(-3600)
-			query.filter(\.$startTime > searchStartTime)
+			// Real times, so it's right in both passes of an hour the clocks repeat.
+			query.filter(\.$startDisplayTime > Date().addingTimeInterval(-3600))
 		}
 
 		if var searchStr = urlQuery.search {
@@ -886,10 +876,28 @@ struct FezController: APIRouteCollection {
 	/// - Returns: 201 Created; `FezData` containing the newly created fez.
 	func createHandler(_ req: Request) async throws -> Response {
 		let data: FezContentData = try ValidatingJSONDecoder().decode(FezContentData.self, fromBodyOf: req)
-		let apptData =  try await createChat(req, data: data)
-		let response = Response(status: .created)
-		try response.content.encode(apptData)
-		return response
+		do {
+			let apptData = try await createChat(req, data: data)
+			let response = Response(status: .created)
+			try response.content.encode(apptData)
+			return response
+		}
+		catch let error as AlreadyExistsError<FriendlyFez> {
+			// A retry of an earlier create: return the original fez. Notifications and bookkeeping already happened the first time.
+			let user = try req.auth.require(UserCacheData.self)
+			let existing = error.existing
+			let ownerID = existing.$owner.id
+			let creatorPivot = try await existing.$participants.$pivots.query(on: req.db).filter(\.$user.$id == ownerID).first()
+			var posts: [FezPostData] = []
+			if data.firstPost != nil,
+					let firstPost = try await FezPost.query(on: req.db).filter(\.$fez.$id == existing.requireID()).sort(\.$id).first() {
+				posts = [try FezPostData(post: firstPost, author: req.userCache.getHeader(firstPost.$author.id))]
+			}
+			let fezData = try buildFezData(from: existing, with: creatorPivot, posts: posts, for: user, on: req)
+			let response = Response(status: .ok)
+			try response.content.encode(fezData)
+			return response
+		}
 	}
 	
 	/// `POST /api/v3/fez/ID/cancel`
@@ -1408,16 +1416,15 @@ extension FezController {
 		}
 
 		if let dayFilter = urlQuery.cruiseday {
-			let portCalendar = Settings.shared.getPortCalendar()
-			if let dayStart = portCalendar.date(byAdding: .day, value: dayFilter, to: Settings.shared.cruiseStartDate()),
-					let dayEnd = portCalendar.date(byAdding: DateComponents(day: 1, hour: 3), to: dayStart) {
-				query.filter(FriendlyFez.self, \.$endTime >= dayStart).filter(FriendlyFez.self, \.$startTime < dayEnd)
-			}
+			// `cruiseday` is 0-based here. Returns items that overlap the day at all.
+			let dayWindow = Settings.shared.sailing.displayDayWindow(dayIndex: dayFilter)
+			query.filter(FriendlyFez.self, \.$endDisplayTime > dayWindow.lowerBound)
+				.filter(FriendlyFez.self, \.$startDisplayTime < dayWindow.upperBound)
 		}
 
 		if urlQuery.hidePast ?? false {
-			let searchStartTime = Settings.shared.timeZoneChanges.displayTimeToPortTime().addingTimeInterval(-3600)
-			query.filter(FriendlyFez.self, \.$startTime > searchStartTime)
+			// Real times, so it's right in both passes of an hour the clocks repeat.
+			query.filter(FriendlyFez.self, \.$startDisplayTime > Date().addingTimeInterval(-3600))
 		}
 
 		if let onlyNew = urlQuery.onlynew {
@@ -1532,9 +1539,11 @@ extension FezController {
 			throw Abort(.badRequest, reason: "Cannot create \(data.fezType.lfgLabel) with 0 participants")
 		}
 		let visibility = try resolveVisibilityForCreate(fezType: data.fezType, requested: data.visibility)
+		let times = try data.scheduleTimes(using: Settings.shared.timeZoneChanges)
 		let fez = FriendlyFez(owner: creator.userID, fezType: data.fezType, visibility: visibility, title: data.title, info: data.info,
-				location: data.location, startTime: data.startTime, endTime: data.endTime, minCapacity: data.minCapacity,
-				maxCapacity: data.maxCapacity)
+				location: data.location, startTime: times.startTime, endTime: times.endTime, minCapacity: data.minCapacity,
+				maxCapacity: data.maxCapacity, idempotencyKey: data.idempotencyKey)
+		fez.startSecondPass = times.startSecondPass
 		fez.participantArray = initialUsers
 		let participantIDs = initialUsers
 		if let firstPost = data.firstPost {
@@ -1549,7 +1558,18 @@ extension FezController {
 		// members or no first post (which a client retry would then duplicate).
 		let insertedFirstPost = try await withProcessedImages(data.firstPost?.images ?? [], usage: .fezPost, on: req) { filenames in
 			try await req.db.transaction { db -> InsertedFezPost? in
-				try await fez.save(on: db)
+				if fez.idempotencyKey != nil {
+					// createDebounced does a raw INSERT that bypasses Fluent's UUID generation, so assign the ID here.
+					// Throws AlreadyExistsError (rolling back this transaction) if this is a retry of an earlier create.
+					fez.id = UUID()
+					try await fez.createDebounced(on: db)
+					// The raw INSERT doesn't wire up the relation properties that a normal save() does.
+					fez.$participants.fromId = fez.id
+					fez.$participants.$pivots.fromId = fez.id
+				}
+				else {
+					try await fez.save(on: db)
+				}
 				let participants = try await User.query(on: db).filter(\.$id ~~ participantIDs).all()
 				try await fez.$participants.attach(participants, on: db,
 						{
@@ -1628,8 +1648,12 @@ extension FezController {
 		fez.visibility = visibility
 		fez.title = data.title
 		fez.info = data.info
-		fez.startTime = Settings.shared.timeZoneChanges.serverTimeToPortTime(data.startTime)
-		fez.endTime = Settings.shared.timeZoneChanges.serverTimeToPortTime(data.endTime)
+		// An unchanged start keeps the pass it was on, so loading a fez and saving it back doesn't move it.
+		let times = try data.scheduleTimes(using: Settings.shared.timeZoneChanges,
+				existing: fez.startTime.map { ($0, fez.startSecondPass) })
+		fez.startTime = times.startTime
+		fez.startSecondPass = times.startSecondPass
+		fez.endTime = times.endTime
 		fez.location = data.location
 		fez.minCapacity = data.minCapacity
 		fez.maxCapacity = data.maxCapacity

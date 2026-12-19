@@ -43,11 +43,22 @@ final class FriendlyFez: Model, Searchable, @unchecked Sendable {
 	/// Moderators can set several statuses on fezPosts that modify editability and visibility.
 	@Enum(key: "mod_status") var moderationStatus: ContentModerationStatus
 
-	/// Start time for the fez. Only meaningful for public fezzes that are organizing an activity.
+	/// Start time for the fez, in port time (see `TimeZoneChangeSet`). Only meaningful for public fezzes that are organizing an activity.
 	@OptionalField(key: "start_time") var startTime: Date?
 
-	/// End  time for the fez.
+	/// TRUE if `startTime` is in an hour the ship's clocks repeat, and means the second time through it, after the clocks go back.
+	/// FALSE everywhere else.
+	@Field(key: "start_second_pass") var startSecondPass: Bool
+
+	/// End time for the fez, in port time. `endTime - startTime` is the length the fez lasts, even if the clocks change during it.
 	@OptionalField(key: "end_time") var endTime: Date?
+
+	/// When the fez really starts: `startTime` as a display time, on the pass `startSecondPass` says. Derived from the stored times and
+	/// the time zone table; see `ScheduleDisplayTimes`. Compare with the real time, never with `startTime`. Nil without a `startTime`.
+	@OptionalField(key: "start_display_time") var startDisplayTime: Date?
+
+	/// When the fez really ends: `startDisplayTime` plus the fez's length. See `startDisplayTime`.
+	@OptionalField(key: "end_display_time") var endDisplayTime: Date?
 
 	/// A minimum headcount needed for the fez to happen. Clients may want to highlight fezzes that are below min capacity in order to
 	/// encourage users to join.
@@ -72,6 +83,11 @@ final class FriendlyFez: Model, Searchable, @unchecked Sendable {
 	// MARK: Relationships
 	/// The creator of the fez.
 	@Parent(key: "owner") var owner: User
+	static let creatorKeyPath: CreatorKeyPath = \.$owner
+
+	/// Client-supplied key that lets a retried create request return the original fez instead of making a duplicate.
+	@OptionalField(key: "idempotency_key") var idempotencyKey: UUID?
+	static let idempotencyKeyKeyPath: IdempotencyKeyKeyPath = \.$idempotencyKey
 
 	/// The participants in the fez. The pivot `FezParticipant` also maintains the read count for each participant.
 	@Siblings(through: FezParticipant.self, from: \.$fez, to: \.$user) var participants: [User]
@@ -103,8 +119,8 @@ final class FriendlyFez: Model, Searchable, @unchecked Sendable {
 	///   - fezType: The type of fez being created.
 	///   - title: The title of the Fez.
 	///   - location: Where the Fez is being held.
-	///   - startTime: When participants should arrive.
-	///   - endTime: Estimated time the fez will complete.
+	///   - startTime: When participants should arrive, in port time (see `TimeZoneChangeSet`).
+	///   - endTime: Estimated time the fez will complete, in port time.
 	///   - minCapacity: How many people are needed make a quorum.
 	///   - maxCapactiy: The max # of people who can attend. Users who join past this number are waitlisted.
 	init(
@@ -117,8 +133,10 @@ final class FriendlyFez: Model, Searchable, @unchecked Sendable {
 		startTime: Date?,
 		endTime: Date?,
 		minCapacity: Int = 0,
-		maxCapacity: Int = 0
+		maxCapacity: Int = 0,
+		idempotencyKey: UUID? = nil
 	) {
+		self.idempotencyKey = idempotencyKey
 		self.$owner.id = owner
 		self.fezType = fezType
 		self.visibility = visibility ?? FezVisibility.defaultVisibility(for: fezType)
@@ -126,8 +144,9 @@ final class FriendlyFez: Model, Searchable, @unchecked Sendable {
 		self.info = info
 		self.location = location
 		self.moderationStatus = .normal
-		self.startTime = Settings.shared.timeZoneChanges.serverTimeToPortTime(startTime)
-		self.endTime = Settings.shared.timeZoneChanges.serverTimeToPortTime(endTime)
+		self.startTime = startTime
+		self.startSecondPass = false
+		self.endTime = endTime
 		self.minCapacity = minCapacity
 		self.maxCapacity = maxCapacity
 		self.postCount = 0
@@ -143,10 +162,17 @@ final class FriendlyFez: Model, Searchable, @unchecked Sendable {
 		self.info = ""
 		self.location = nil
 		self.moderationStatus = .normal
+		self.startSecondPass = false
 		self.minCapacity = 0
 		self.maxCapacity = 0
 		self.postCount = 0
 		self.cancelled = false
+	}
+}
+
+extension FriendlyFez: Debouncable {
+	func hasSamePostContent(as other: FriendlyFez) -> Bool {
+		return other.fezType == self.fezType && other.title == self.title && other.info == self.info
 	}
 }
 
@@ -199,13 +225,12 @@ struct AddVisibilityFieldToFriendlyFezSchema: AsyncMigration {
 			.update()
 		// Backfill: existing LFGs become .public (their correct default); everything else
 		// (seamail, personalEvent, privateEvent) is already correctly defaulted to .private.
-		let lfgFezzes = try await FriendlyFez.query(on: database)
+		// This is a column-limited update rather than loading models: loading would select every column on the current model,
+		// including ones that later migrations add, which don't exist yet when this runs on a fresh database.
+		try await FriendlyFez.query(on: database)
 			.filter(\.$fezType ~~ FezType.lfgTypes)
-			.all()
-		for fez in lfgFezzes {
-			fez.visibility = .public
-			try await fez.save(on: database)
-		}
+			.set(\.$visibility, to: .public)
+			.update()
 	}
 
 	func revert(on database: Database) async throws {

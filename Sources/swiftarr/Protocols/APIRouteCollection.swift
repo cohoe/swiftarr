@@ -91,6 +91,7 @@ extension APIRouteCollection {
 	var searchStringParam: PathComponent { PathComponent(":search_string") }
 	var dailyThemeIDParam: PathComponent { PathComponent(":daily_theme_id") }
 	var clientAppIDParam: PathComponent { PathComponent(":client_app_id") }
+	var locationIDParam: PathComponent { PathComponent(":location_id") }
 	var accessLevelParam: PathComponent { PathComponent(":access_level") }
 	var boardgameIDParam: PathComponent { PathComponent(":boardgame_id") }
 	var songIDParam: PathComponent { PathComponent(":karaoke_song+id") }
@@ -617,12 +618,13 @@ extension APIRouteCollection {
 		// but this just seems easier for now.
 		try await addNotifications(
 			users: [userID],
-			type: .nextFollowedEventTime(nextFavoriteEvent?.startTime, nextFavoriteEvent?.id),
+			type: .nextFollowedEventTime(nextFavoriteEvent.map { ScheduleDisplayTimes.displayTimes(of: $0, using: Settings.shared.timeZoneChanges).start },
+					nextFavoriteEvent?.id),
 			info: "",
 			on: req
 		)
 		if let event = nextFavoriteEvent, let id = event.id {
-			return (event.startTime, id)
+			return (ScheduleDisplayTimes.displayTimes(of: event, using: Settings.shared.timeZoneChanges).start, id)
 		}
 		return nil
 	}
@@ -636,11 +638,13 @@ extension APIRouteCollection {
 		// but this just seems easier for now.
 		try await addNotifications(
 			users: [userID],
-			type: .nextJoinedLFGTime(nextJoinedLFG?.startTime, nextJoinedLFG?.id),
+			type: .nextJoinedLFGTime(nextJoinedLFG.flatMap { ScheduleDisplayTimes.displayTimes(of: $0, using: Settings.shared.timeZoneChanges).start },
+					nextJoinedLFG?.id),
 			info: "",
 			on: req
 		)
-		if let lfg = nextJoinedLFG, let lfgID = lfg.id, let lfgStartTime = lfg.startTime {
+		if let lfg = nextJoinedLFG, let lfgID = lfg.id,
+				let lfgStartTime = ScheduleDisplayTimes.displayTimes(of: lfg, using: Settings.shared.timeZoneChanges).start {
 			return (lfgStartTime, lfgID)
 		}
 		return nil
